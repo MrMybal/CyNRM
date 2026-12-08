@@ -1,0 +1,8 @@
+// CyNRM compute programs compiled at build time (name, source, entryPoint, profile, capabilities, defines)
+CYNRM_PROGRAM(nrm_volumetric_fp16,    "nrm_volumetric.slang",        "mainVolumetric",       "spirv_1_6", "",                       "CYNRM_PATH_FP16=1")
+CYNRM_PROGRAM(nrm_volumetric_dp4a,    "nrm_volumetric.slang",        "mainVolumetric",       "spirv_1_6", "sm_6_4",                 "CYNRM_PATH_DP4A=1")
+CYNRM_PROGRAM(nrm_volumetric_coopvec, "nrm_volumetric.slang",        "mainVolumetric",       "spirv_1_6", "spvCooperativeVectorNV", "CYNRM_PATH_COOPVEC=1")
+CYNRM_PROGRAM(nrm_temporal_upsample,  "nrm_temporal_upsample.slang", "mainTemporalUpsample", "spirv_1_6", "",                       "")
+CYNRM_PROGRAM(nrm_surface_fp16,       "nrm_surface.slang",           "mainSurface",          "spirv_1_6", "",                       "CYNRM_PATH_FP16=1")
+CYNRM_PROGRAM(nrm_surface_dp4a,       "nrm_surface.slang",           "mainSurface",          "spirv_1_6", "sm_6_4",                 "CYNRM_PATH_DP4A=1")
+CYNRM_PROGRAM(nrm_surface_coopvec,    "nrm_surface.slang",           "mainSurface",          "spirv_1_6", "spvCooperativeVectorNV", "CYNRM_PATH_COOPVEC=1")

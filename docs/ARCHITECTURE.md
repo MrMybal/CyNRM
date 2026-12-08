@@ -1,0 +1,108 @@
+# CyNRM Architecture & Specification
+
+## 1. CMake Tree
+
+```text
+CyNRM/
+├── CMakeLists.txt
+├── LICENSE                                  # MIT License
+├── README.md
+├── .github/workflows/ci.yml                 # Headless CPU CI (-DCYNRM_ENABLE_VULKAN=OFF)
+├── cmake/
+│   ├── ImportCyNNL.cmake                    # add_subdirectory(../CyNNL) or find_package(CyNNL 0.4 CONFIG)
+│   └── FetchDeps.cmake                      # MIT doctest (reuses CyNNL bundled doctest offline)
+├── docs/
+│   └── ARCHITECTURE.md
+├── include/cynrm/
+│   ├── core/
+│   │   ├── types.hpp                        # Vec/Mat/Aabb/Ray, NrmMode, QualityPreset, Camera, Params
+│   │   ├── occupancy_grid.hpp               # OccupancyMajorantGrid3D (32^3/64^3, 1B/voxel, conservative DDA)
+│   │   ├── format.hpp                       # .cynrm v1 binary format (64B header + CRC32 + META/OCCG/CYNN)
+│   │   ├── procedural.hpp                   # DenseVolume3D + Cumulus Cloud / Smoke+Fire / Organic Arch SDF
+│   │   ├── raymarch_cpu.hpp                 # Reference CPU raymarcher (Dense GT + CpuNrmSession, PSNR/SSIM, PPM)
+│   │   └── config.hpp                       # Preset network configs (Tiny 2x16, Balanced 2x32, Ultra 3x64)
+│   ├── bake/
+│   │   └── baker.hpp                        # CPU + GPU volumetric/SDF baker & compressor
+│   └── vk/
+│       ├── shader_source.hpp                # IShaderBinarySource + SpirvLibrary (CYNRM_EMBED_SPIRV=OFF)
+│       └── session_vk.hpp                   # VkNrmSession (cynnlEvalInline BDA, FP16/DP4a/CoopVec, Early-Z, Temporal)
+├── shaders/
+│   ├── public/
+│   │   └── cynrm.slang                      # Public Slang module (DDA, Beer-Lambert, HG phase, Over-Relaxed SDF)
+│   └── kernels/
+│       ├── nrm_volumetric.slang             # Mode 1 compute shader (FP16 / DP4a / CoopVec via BDA)
+│       ├── nrm_temporal_upsample.slang      # Reprojection + Depth-Aware Bilateral Upsample + Early-Z Composite
+│       └── nrm_surface.slang                # Mode 2 compute shader (Over-Relaxed Sphere Trace + G-Buffer)
+├── src/
+│   ├── core/
+│   │   ├── config.cpp
+│   │   ├── occupancy_grid.cpp
+│   │   ├── format.cpp
+│   │   ├── procedural.cpp
+│   │   └── raymarch_cpu.cpp
+│   ├── bake/
+│   │   ├── baker_cpu.cpp
+│   │   ├── baker_gpu.cpp                    # Compiled when CYNRM_ENABLE_VULKAN=ON
+│   │   └── main_cli.cpp                     # CLI: cynrm-bake
+│   └── vk/
+│       ├── CMakeLists.txt
+│       ├── programs.inc
+│       ├── shader_source.cpp
+│       └── session_vk.cpp
+├── tests/
+│   ├── cpu/
+│   │   ├── main.cpp
+│   │   ├── test_format_and_grid.cpp
+│   │   └── test_raymarch_and_bake_cpu.cpp
+│   └── vulkan/
+│       ├── CMakeLists.txt
+│       ├── main.cpp
+│       └── test_vulkan_nrm.cpp
+└── bench/
+    ├── CMakeLists.txt
+    └── main_bench.cpp                       # Compression, 1080p/1440p Full/Half/Quarter, Skip ON/OFF, PPM dumps
+```
+
+## 2. `.cynrm` Binary Format Specification (v1)
+
+Little-endian, zero Vulkan dependency, strict bounds and IEEE 802.3 CRC32 verification:
+
+- **Header (`CynrmFileHeader`, 64 bytes)**:
+  - `magic[8]` = `"CYNRM\0\r\n"`
+  - `formatVersion` = `1`
+  - `mode` (`0 = Volumetric`, `1 = Surface`)
+  - `sectionCount` (`3`: `META`, `OCCG`, `CYNN`)
+  - `headerSize` = `64`
+  - `totalFileSize` (`uint64_t`)
+  - `payloadCrc32` (CRC32 over `[headerSize .. totalFileSize)`)
+  - `headerCrc32` (CRC32 over `[0 .. 36)`)
+  - `reserved[24]` (must be 0)
+- **Section Table (`sectionCount * 32` bytes, `CynrmSectionEntry`)**:
+  - `tag[4]`, `flags`, `offset` (64-byte aligned), `byteSize`, `crc32`, `reserved`
+- **Sections**:
+  1. `META`: POD `CynrmMetaPayload` (AABB min/max, `VolumetricParams`, `SurfaceParams`, `QualityPreset`, dense reference dimensions/channels/bytes, output scaling factors).
+  2. `OCCG`: `OccupancyMajorantGrid3D` header (`dimX, dimY, dimZ`, `mode`, `maxValueScale`, `emptyCellCount`) + `dimX * dimY * dimZ` conservative `uint8_t` majorants (32 KiB for 32^3, 256 KiB for 64^3).
+  3. `CYNN`: Embedded `.cynnl` payload produced by `cynnl::serializeNetwork()` (FP16 + FP32 + Encoding + EMA weights).
+
+## 3. `OccupancyMajorantGrid3D` Conservative Empty-Space Accelerator
+
+- Resolution `32^3` (32 KiB) or `64^3` (256 KiB), **1 byte/voxel** (`uint8_t`).
+- **Mode 1 (Volumetric)**:
+  - Stores conservative **upper bound** of extinction density per macro-cell (dilated by 1 voxel of the source grid to cover trilinear interpolation footprint + quantization rounded **up** with `ceil`):
+    - `q = 0` iff the macro-cell is strictly empty (`maxSigma <= threshold`).
+    - `q = clamp(ceil(maxSigma / scale * 255.0), 1, 255)` otherwise.
+  - Guarantee: `dequant(q) >= trueMaxSigma` everywhere -> **0 false negatives** during Amanatides-Woo 3D DDA traversal.
+- **Mode 2 (Surface)**:
+  - Stores conservative **lower bound** of positive distance to the zero-isosurface (`minDist` over cell corners & interior minus half-voxel safety margin, quantized **down** with `floor`):
+    - `q = 0` means the macro-cell may contain or be adjacent to the surface -> enter Neural Sphere Tracing.
+    - `q > 0` means the entire cell is strictly outside the surface by at least `dequant(q) > 0` -> skip cell immediately!
+
+## 4. `CyNNL 0.4.0` `cynnlEvalInline` BDA Integration
+
+- `VkNrmSession` creates `cynnl::vk::VkNetwork` with `VkNetworkCreateInfo::deviceAddressBuffers = true`.
+- Retrieves `InlineEvalDesc` (`makeInlineEvalDesc`) and `InlineInferAddresses` (`inlineInferAddresses`, 88 bytes of 64-bit `VkDeviceAddress` pointers) and uploads a single compact `NrmInlineUniform` buffer (or push-constant/storage block).
+- Inside `nrm_volumetric.slang` and `nrm_surface.slang`, compiled with `-profile spirv_1_6 -fvk-use-scalar-layout -fvk-use-entrypoint-name`:
+  - **FP16 variant**: `import cynnl;` -> `cynnlEvalInline(desc, 0u, netAddrs, inVec, outVec)`.
+  - **CoopVec variant** (`-capability spvCooperativeVectorNV`): `import cynnl; import cynnl_inline_eval_coopvec;` -> `cynnlEvalInline(desc, 0u, netAddrs, inVec, outVec)` (automatically takes Tensor Core CoopVec when `CYNNL_INLINE_FLAG_COOPVEC_READY` is set, else FP16).
+  - **DP4a variant** (`-capability sm_6_4`): `cynnlEvalInlineDp4a(...)` directly over `CynnlArrayAt` / `CynnlBytesAt` from `CynnlInlineAddresses`.
+- Every sample along the ray is evaluated **entirely in registers inside the raymarch loop**, with zero intermediate VRAM round-trips!

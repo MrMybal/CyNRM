@@ -1,0 +1,48 @@
+name: CyNRM Headless CPU CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  cpu-headless:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout CyNRM
+        uses: actions/checkout@v4
+        with:
+          path: CyNRM
+
+      - name: Checkout CyNNL 0.4.0 (sibling dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/CyNNL
+          path: CyNNL
+        continue-on-error: true
+
+      - name: Configure (CPU-only headless, Vulkan OFF)
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        shell: bash
+        run: |
+          cmake -S CyNRM -B build-cpu \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCYNNL_DIR=CyNNL \
+            -DCYNRM_ENABLE_VULKAN=OFF \
+            -DCYNRM_BUILD_TESTS=ON \
+            -DCYNRM_BUILD_CLI=ON \
+            -DCYNRM_WARNINGS_AS_ERRORS=ON
+
+      - name: Build CPU targets
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        shell: bash
+        run: cmake --build build-cpu --config Release --parallel
+
+      - name: Run cynrm-tests-cpu
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        shell: bash
+        run: ctest --test-dir build-cpu -C Release --output-on-failure
