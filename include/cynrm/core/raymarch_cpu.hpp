@@ -25,6 +25,9 @@ struct VolumetricFrameOutput {
     std::vector<uint32_t> stepCounts;
     double avgStepsPerPixel = 0.0;
     double avgSkippedCellsPerPixel = 0.0;
+    // Not ok: the network could not be evaluated, or the asset is not a volume. The image keeps its size
+    // but means nothing.
+    Status status = Status::success();
 };
 
 struct SurfaceFrameOutput {
@@ -37,6 +40,7 @@ struct SurfaceFrameOutput {
     std::vector<Vec3> shadedRgb;        // simple normal/key-light visualization for PPM dumps
     double avgStepsPerPixel = 0.0;
     uint32_t totalHits = 0;
+    Status status = Status::success();  // as in VolumetricFrameOutput
 };
 
 // Optional scene linear depth buffer for Early-Z occlusion (size = width * height, or empty for no occlusion).

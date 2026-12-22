@@ -23,7 +23,91 @@ namespace {
     return lerp(settings.backgroundHorizon, settings.backgroundColor, std::pow(t, 0.65f));
 }
 
-template <typename EvalFn>
+[[nodiscard]] VolumetricFrameOutput emptyVolumetricFrame(uint32_t width, uint32_t height) {
+    VolumetricFrameOutput out;
+    out.width = width;
+    out.height = height;
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    out.radianceTransmittance.resize(pixelCount, {0.0f, 0.0f, 0.0f, 1.0f});
+    out.compositedRgb.resize(pixelCount, {0.0f, 0.0f, 0.0f});
+    out.stepCounts.resize(pixelCount, 0u);
+    return out;
+}
+
+[[nodiscard]] SurfaceFrameOutput emptySurfaceFrame(const CameraParams& camera, uint32_t width, uint32_t height) {
+    SurfaceFrameOutput out;
+    out.width = width;
+    out.height = height;
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    out.hitDepth.resize(pixelCount, camera.farPlane);
+    out.worldNormal.resize(pixelCount, {0.0f, 0.0f, 0.0f});
+    out.hitMask.resize(pixelCount, 0u);
+    out.stepCounts.resize(pixelCount, 0u);
+    out.shadedRgb.resize(pixelCount, {0.0f, 0.0f, 0.0f});
+    return out;
+}
+
+[[nodiscard]] Status firstError(const std::vector<Status>& all) {
+    for (const Status& st : all) {
+        if (!st.ok()) {
+            return st;
+        }
+    }
+    return Status::success();
+}
+
+// Network and the memory of its inference, for one chunk of a parallelFor.
+class NetworkEvaluator {
+public:
+    NetworkEvaluator(const cynnl::CpuNetwork& net, cynnl::CpuPrecisionMode precision)
+        : net_(&net), precision_(precision) {
+        auto ws = cynnl::CpuInferWorkspace::create(net, 1u);
+        if (ws.ok()) {
+            workspace_ = std::move(ws.value());
+        } else {
+            status_ = ws.status();
+        }
+    }
+
+    // First error of this evaluator. After it, nothing is evaluated: `out` keeps its values.
+    [[nodiscard]] const Status& status() const noexcept { return status_; }
+
+    void operator()(const Vec3& u, const Vec3& rayDir, float* out) {
+        if (!status_.ok()) {
+            return;
+        }
+        const float in[6] = {
+            std::clamp(u.x, 0.0f, 1.0f), std::clamp(u.y, 0.0f, 1.0f), std::clamp(u.z, 0.0f, 1.0f),
+            rayDir.x, rayDir.y, rayDir.z
+        };
+        Status st = net_->infer(std::span<const float>(in, net_->inputDim()), std::span<float>(out, net_->outputDim()),
+                                1u, workspace_, /*useEmaWeights=*/true, /*networkId=*/0u, precision_);
+        if (!st.ok()) {
+            status_ = std::move(st);
+        }
+    }
+
+private:
+    const cynnl::CpuNetwork* net_;
+    cynnl::CpuPrecisionMode precision_;
+    cynnl::CpuInferWorkspace workspace_;
+    Status status_ = Status::success();
+};
+
+struct DenseVolumeEvaluator {
+    const DenseVolume3D& vol;
+    [[nodiscard]] Status status() const { return Status::success(); }
+    void operator()(const Vec3& u, const Vec3&, float* out) const { vol.sampleTrilinear(u, out); }
+};
+
+struct DenseSdfEvaluator {
+    const DenseVolume3D& vol;
+    [[nodiscard]] Status status() const { return Status::success(); }
+    float operator()(const Vec3& worldPos) const { return vol.sampleChannelTrilinear(vol.aabb.worldToNorm(worldPos), 0u); }
+};
+
+// `makeEvaluator`: called once per chunk of rows, so that no two threads share an evaluator.
+template <typename MakeEvaluatorFn>
 VolumetricFrameOutput raymarchVolumetricGeneric(
     const Aabb& aabb,
     const VolumetricParams& vp,
@@ -33,15 +117,10 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
     const RaymarchSettings& settings,
     SceneDepthView sceneDepth,
     const LightGrid& lightDensity, // empty when settings.dynamicLight is not set
-    EvalFn&& evalSample)
+    MakeEvaluatorFn&& makeEvaluator)
 {
-    VolumetricFrameOutput out;
-    out.width = width;
-    out.height = height;
+    VolumetricFrameOutput out = emptyVolumetricFrame(width, height);
     const size_t pixelCount = static_cast<size_t>(width) * height;
-    out.radianceTransmittance.resize(pixelCount, {0.0f, 0.0f, 0.0f, 1.0f});
-    out.compositedRgb.resize(pixelCount, {0.0f, 0.0f, 0.0f});
-    out.stepCounts.resize(pixelCount, 0u);
 
     const float diag = length(aabb.extent());
     const int maxSamples = static_cast<int>(std::clamp(settings.maxSteps, 1u, 1u << 30));
@@ -53,8 +132,10 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
 
     std::vector<uint64_t> rowSteps(height, 0u);
     std::vector<uint64_t> rowSkipped(height, 0u);
+    std::vector<Status> rowStatus(height, Status::success()); // first row of each chunk
 
     cynnl::parallelFor(height, [&](uint32_t y0, uint32_t y1, uint32_t) {
+        auto evalSample = makeEvaluator();
         for (uint32_t y = y0; y < y1; ++y) {
             uint64_t localSteps = 0;
             uint64_t localSkipped = 0;
@@ -153,7 +234,9 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
             rowSteps[y] = localSteps;
             rowSkipped[y] = localSkipped;
         }
+        rowStatus[y0] = evalSample.status();
     });
+    out.status = firstError(rowStatus);
 
     const uint64_t totalSteps = std::accumulate(rowSteps.begin(), rowSteps.end(), uint64_t{0});
     const uint64_t totalSkipped = std::accumulate(rowSkipped.begin(), rowSkipped.end(), uint64_t{0});
@@ -162,7 +245,8 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
     return out;
 }
 
-template <typename EvalSdfFn>
+// `makeEvaluator`: as for raymarchVolumetricGeneric().
+template <typename MakeEvaluatorFn>
 SurfaceFrameOutput raymarchSurfaceGeneric(
     const Aabb& aabb,
     const SurfaceParams& sp,
@@ -171,17 +255,10 @@ SurfaceFrameOutput raymarchSurfaceGeneric(
     uint32_t width, uint32_t height,
     const RaymarchSettings& settings,
     SceneDepthView sceneDepth,
-    EvalSdfFn&& evalSdfWorld)
+    MakeEvaluatorFn&& makeEvaluator)
 {
-    SurfaceFrameOutput out;
-    out.width = width;
-    out.height = height;
+    SurfaceFrameOutput out = emptySurfaceFrame(camera, width, height);
     const size_t pixelCount = static_cast<size_t>(width) * height;
-    out.hitDepth.resize(pixelCount, camera.farPlane);
-    out.worldNormal.resize(pixelCount, {0.0f, 0.0f, 0.0f});
-    out.hitMask.resize(pixelCount, 0u);
-    out.stepCounts.resize(pixelCount, 0u);
-    out.shadedRgb.resize(pixelCount, {0.0f, 0.0f, 0.0f});
 
     const float omega = settings.enableOverRelaxation ? std::clamp(sp.overRelaxOmega, 1.0f, 1.6f) : 1.0f;
     const bool useSkip = settings.enableEmptySpaceSkipping && occGrid != nullptr && occGrid->valid();
@@ -189,8 +266,10 @@ SurfaceFrameOutput raymarchSurfaceGeneric(
 
     std::vector<uint64_t> rowSteps(height, 0u);
     std::vector<uint32_t> rowHits(height, 0u);
+    std::vector<Status> rowStatus(height, Status::success()); // first row of each chunk
 
     cynnl::parallelFor(height, [&](uint32_t y0, uint32_t y1, uint32_t) {
+        auto evalSdfWorld = makeEvaluator();
         for (uint32_t y = y0; y < y1; ++y) {
             uint64_t localSteps = 0;
             uint32_t localHits = 0;
@@ -333,7 +412,9 @@ SurfaceFrameOutput raymarchSurfaceGeneric(
             rowSteps[y] = localSteps;
             rowHits[y] = localHits;
         }
+        rowStatus[y0] = evalSdfWorld.status();
     });
+    out.status = firstError(rowStatus);
 
     const uint64_t totalSteps = std::accumulate(rowSteps.begin(), rowSteps.end(), uint64_t{0});
     out.totalHits = std::accumulate(rowHits.begin(), rowHits.end(), uint32_t{0});
@@ -373,9 +454,7 @@ VolumetricFrameOutput renderDenseVolumeCpu(const DenseVolume3D& vol,
     return raymarchVolumetricGeneric(
         vol.aabb, vol.volumetric, occGrid, camera, width, height, settings, sceneDepth,
         settings.dynamicLight ? buildLightDensity(vol) : LightGrid{},
-        [&](const Vec3& u, const Vec3&, float* outCh) {
-            vol.sampleTrilinear(u, outCh);
-        });
+        [&]() { return DenseVolumeEvaluator{vol}; });
 }
 
 SurfaceFrameOutput renderDenseSdfCpu(const DenseVolume3D& sdfVol,
@@ -387,15 +466,13 @@ SurfaceFrameOutput renderDenseSdfCpu(const DenseVolume3D& sdfVol,
 {
     return raymarchSurfaceGeneric(
         sdfVol.aabb, sdfVol.surface, occGrid, camera, width, height, settings, sceneDepth,
-        [&](const Vec3& worldPos) -> float {
-            const Vec3 u = sdfVol.aabb.worldToNorm(worldPos);
-            return sdfVol.sampleChannelTrilinear(u, 0u);
-        });
+        [&]() { return DenseSdfEvaluator{sdfVol}; });
 }
 
 struct CpuNrmSession::LightDensity {
     std::once_flag once;
-    LightGrid grid = LightGrid(static_cast<size_t>(kLightGridDim) * kLightGridDim * kLightGridDim, 0.0f);
+    LightGrid grid;
+    Status status = Status::success();
 };
 
 Result<CpuNrmSession> CpuNrmSession::create(NrmAsset asset) {
@@ -415,43 +492,33 @@ VolumetricFrameOutput CpuNrmSession::renderVolumetric(const CameraParams& camera
                                                       SceneDepthView sceneDepth,
                                                       cynnl::CpuPrecisionMode precision) const
 {
+    const auto failed = [&](Status status) {
+        VolumetricFrameOutput out = emptyVolumetricFrame(width, height);
+        out.status = std::move(status);
+        return out;
+    };
+    if (asset_.mode != NrmMode::Volumetric || !asset_.valid()) {
+        return failed(Status::error(StatusCode::InvalidArgument, "renderVolumetric: the session has no volumetric asset"));
+    }
     const auto& net = *asset_.network;
-    const uint32_t inDim = net.inputDim();
-    const bool useDir = (inDim >= 6u);
     if (settings.dynamicLight) {
         std::call_once(lightDensity_->once, [this]() {
-            if (auto grid = buildLightDensity(asset_); grid.ok()) {
+            auto grid = buildLightDensity(asset_);
+            if (grid.ok()) {
                 lightDensity_->grid = std::move(grid.value());
+            } else {
+                lightDensity_->status = grid.status();
             }
         });
+        if (!lightDensity_->status.ok()) {
+            return failed(lightDensity_->status);
+        }
     }
 
-    // Each worker thread gets its own zero-allocation CpuInferWorkspace!
-    // We use a thread_local workspace keyed by network pointer / dims for reentrant zero-alloc eval.
     return raymarchVolumetricGeneric(
         asset_.aabb, asset_.volumetric, &asset_.occupancyGrid, camera, width, height, settings, sceneDepth,
         lightDensity_->grid,
-        [&](const Vec3& u, const Vec3& rayDir, float* outCh) {
-            thread_local const cynnl::CpuNetwork* tlNet = nullptr;
-            thread_local cynnl::CpuInferWorkspace tlWs;
-            if (tlNet != &net || !tlWs.valid()) {
-                auto wsRes = cynnl::CpuInferWorkspace::create(net, 1u);
-                if (wsRes.ok()) {
-                    tlWs = std::move(wsRes.value());
-                    tlNet = &net;
-                }
-            }
-            float inBuf[6] = {
-                std::clamp(u.x, 0.0f, 1.0f),
-                std::clamp(u.y, 0.0f, 1.0f),
-                std::clamp(u.z, 0.0f, 1.0f),
-                rayDir.x, rayDir.y, rayDir.z
-            };
-            const uint32_t actualIn = useDir ? 6u : 3u;
-            (void)net.infer(std::span<const float>(inBuf, actualIn),
-                            std::span<float>(outCh, 4u),
-                            1u, tlWs, /*useEmaWeights=*/true, /*networkId=*/0u, precision);
-        });
+        [&]() { return NetworkEvaluator(net, precision); });
 }
 
 SurfaceFrameOutput CpuNrmSession::renderSurface(const CameraParams& camera,
@@ -460,34 +527,29 @@ SurfaceFrameOutput CpuNrmSession::renderSurface(const CameraParams& camera,
                                                 SceneDepthView sceneDepth,
                                                 cynnl::CpuPrecisionMode precision) const
 {
+    if (asset_.mode != NrmMode::Surface || !asset_.valid()) {
+        SurfaceFrameOutput out = emptySurfaceFrame(camera, width, height);
+        out.status = Status::error(StatusCode::InvalidArgument, "renderSurface: the session has no surface asset");
+        return out;
+    }
     const auto& net = *asset_.network;
     const float sdfScale = asset_.surface.sdfScale;
     const Aabb aabb = asset_.aabb;
 
+    struct Evaluator {
+        NetworkEvaluator eval;
+        const Aabb& aabb;
+        float sdfScale;
+        [[nodiscard]] const Status& status() const noexcept { return eval.status(); }
+        float operator()(const Vec3& worldPos) {
+            float out = 1.0f; // far from any surface if the network cannot be evaluated
+            eval(aabb.worldToNorm(worldPos), Vec3{}, &out);
+            return out * sdfScale;
+        }
+    };
     return raymarchSurfaceGeneric(
         asset_.aabb, asset_.surface, &asset_.occupancyGrid, camera, width, height, settings, sceneDepth,
-        [&](const Vec3& worldPos) -> float {
-            thread_local const cynnl::CpuNetwork* tlNet = nullptr;
-            thread_local cynnl::CpuInferWorkspace tlWs;
-            if (tlNet != &net || !tlWs.valid()) {
-                auto wsRes = cynnl::CpuInferWorkspace::create(net, 1u);
-                if (wsRes.ok()) {
-                    tlWs = std::move(wsRes.value());
-                    tlNet = &net;
-                }
-            }
-            const Vec3 u = aabb.worldToNorm(worldPos);
-            float inBuf[3] = {
-                std::clamp(u.x, 0.0f, 1.0f),
-                std::clamp(u.y, 0.0f, 1.0f),
-                std::clamp(u.z, 0.0f, 1.0f)
-            };
-            float outVal = 0.0f;
-            (void)net.infer(std::span<const float>(inBuf, 3u),
-                            std::span<float>(&outVal, 1u),
-                            1u, tlWs, /*useEmaWeights=*/true, /*networkId=*/0u, precision);
-            return outVal * sdfScale;
-        });
+        [&]() { return Evaluator{NetworkEvaluator(net, precision), aabb, sdfScale}; });
 }
 
 ImageQualityMetrics computeImageQuality(std::span<const Vec3> refImg,

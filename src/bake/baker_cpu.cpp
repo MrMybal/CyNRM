@@ -174,13 +174,22 @@ Result<BakeResult> bakeVolumeCpu(const DenseVolume3D& volume, const BakeOptions&
     cynnl::Rng rng(options.seed + 101ull);
 
     float lastLoss = 0.0f;
+    uint32_t failedSteps = 0;
+    Status trainError = Status::success();
     for (uint32_t step = 0; step < options.trainSteps; ++step) {
         fillTrainingBatch(volume, active, batchSize, inDim, outDim,
                           options.activeSampleRatio, rng, inBatch, tgtBatch);
         auto lossRes = net->tryTrainStep(inBatch, tgtBatch, batchSize, 0u);
         if (lossRes.ok()) {
             lastLoss = lossRes.value();
+        } else {
+            // This step changed nothing: the training goes on with the next samples.
+            ++failedSteps;
+            trainError = lossRes.status();
         }
+    }
+    if (failedSteps > 0u && failedSteps == options.trainSteps) {
+        return trainError; // the network is not trained at all
     }
 
     // Bake EMA weights into master & derived FP16/INT8 weights so compact .cynrm saves the EMA weights cleanly.
