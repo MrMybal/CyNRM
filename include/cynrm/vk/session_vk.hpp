@@ -72,6 +72,9 @@ struct VkNrmSessionCreateInfo {
     bool autoUploadFromAsset = true;                   // synchronous upload using queue + cmdPool below
     VkQueue uploadQueue = VK_NULL_HANDLE;
     VkCommandPool uploadCmdPool = VK_NULL_HANDLE;
+    // Mode 1: accept RaymarchSettings::dynamicLight. create() then samples the density of the network on
+    // the CPU (a few ms) and the session needs the nrm_sun_depth program and 256 KiB of GPU memory.
+    bool dynamicLighting = false;
 };
 
 // Non-owning Vulkan 1.3/1.4 neural raymarching runtime session.

@@ -79,3 +79,54 @@ TEST_CASE("O1 (GPU): long skips through a hollow volume march the same cells as 
     CHECK(different * 500u < ref.stepCounts.size()); // samples that fall on a cell boundary
     CHECK(computeImageQuality(ref.compositedRgb, gpu.value().compositedRgb, W, H).psnrDb > 45.0);
 }
+
+TEST_CASE("A1 (GPU): the light may change every frame and matches the CPU") {
+    auto& host = test::sharedHost();
+    constexpr uint32_t W = 96u, H = 96u;
+    // Constant density cut into a hollow shape by the occupancy grid.
+    NrmAsset asset = test::constantAsset({{-1.0f, -0.5f, -1.0f}, {1.0f, 1.0f, 1.5f}}, 1.0f, {0.5f, 0.6f, 0.7f}, 3.0f);
+    OccupancyGridHeader h{};
+    h.dimX = h.dimY = h.dimZ = 16u;
+    std::vector<uint8_t> cells(16u * 16u * 16u, 0u);
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        const uint32_t x = i % 16u, y = (i / 16u) % 16u, z = i / 256u;
+        cells[i] = (x + z < 14u || y > 11u) ? 255u : 0u;
+    }
+    auto grid = OccupancyMajorantGrid3D::fromRaw(h, cells);
+    REQUIRE(grid.ok());
+    asset.occupancyGrid = std::move(grid.value());
+
+    const CameraParams cam = CameraParams::lookAt({1.4f, 0.9f, 3.4f}, {0.0f, 0.2f, 0.0f}, {0.0f, 1.0f, 0.0f}, 45.0f, 1.0f);
+    RaymarchSettings s{};
+    s.enableJitter = false;
+
+    auto baked = test::makeSession(asset, W, H);
+    s.dynamicLight = bakedLight(asset.volumetric);
+    CHECK_FALSE(baked.renderVolumetricSync(host.queue(), host.commandPool(), cam, W, H, s).ok());
+
+    auto sess = test::makeSession(asset, W, H, cynnl::ExecutionBackend::Auto, /*dynamicLighting=*/true);
+    auto cpu = CpuNrmSession::create(asset);
+    REQUIRE(cpu.ok());
+    std::vector<Vec3> previous;
+    // The last one has no direction: straight up, as normalize() decides on the CPU.
+    for (const Vec3& sun : {Vec3{0.5f, 0.6f, 0.4f}, Vec3{-1.0f, 0.1f, 0.0f}, Vec3{0.0f, -2.0f, 0.0f}, Vec3{}}) {
+        CAPTURE(sun.x);
+        CAPTURE(sun.y);
+        s.dynamicLight->sunDir = sun;
+        s.dynamicLight->sunColor = {2.0f, 1.0f + sun.y, 0.5f};
+        auto gpu = sess.renderVolumetricSync(host.queue(), host.commandPool(), cam, W, H, s);
+        REQUIRE(gpu.ok());
+        const auto ref = cpu.value().renderVolumetric(cam, W, H, s);
+        CHECK(computeImageQuality(ref.compositedRgb, gpu.value().compositedRgb, W, H).psnrDb > 45.0);
+        if (!previous.empty()) {
+            CHECK(computeImageQuality(previous, gpu.value().compositedRgb, W, H).psnrDb < 35.0);
+        }
+        previous = gpu.value().compositedRgb;
+    }
+    // Back to the baked light in the same session.
+    s.dynamicLight.reset();
+    auto a = sess.renderVolumetricSync(host.queue(), host.commandPool(), cam, W, H, s);
+    auto b = baked.renderVolumetricSync(host.queue(), host.commandPool(), cam, W, H, s);
+    REQUIRE((a.ok() && b.ok()));
+    CHECK(computeImageQuality(a.value().compositedRgb, b.value().compositedRgb, W, H).psnrDb > 90.0);
+}

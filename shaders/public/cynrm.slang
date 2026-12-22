@@ -15,6 +15,10 @@ public static const uint CYNRM_FLAG_JITTER           = 1u << 1;
 public static const uint CYNRM_FLAG_OVER_RELAX       = 1u << 2;
 public static const uint CYNRM_FLAG_HAS_SCENE_DEPTH  = 1u << 3;
 public static const uint CYNRM_FLAG_HAS_HISTORY      = 1u << 4;
+public static const uint CYNRM_FLAG_DYNAMIC_LIGHT    = 1u << 5; // the light is computed, the baked radiance ignored
+
+// Nodes per axis of the light grid, mirrors cynrm::kLightGridDim.
+public static const uint CYNRM_LIGHT_GRID_DIM = 32u;
 
 public static const float CYNRM_PI = 3.14159265358979323846;
 
@@ -39,9 +43,11 @@ public struct CynrmRaymarchParams {
     public float4 camUpAspect;               // [304] xyz = up, w = aspect
     public float4 aabbMinStyle;              // [320] xyz = aabb.minBounds, w = style (0=Cloud, 1=SmokeFire)
     public float4 aabbMaxViewDep;            // [336] xyz = aabb.maxBounds, w = viewDependent (0 or 1)
+    // The sun colour, the ambient colour and the powder strength only have an effect with
+    // CYNRM_FLAG_DYNAMIC_LIGHT: otherwise the light is in the radiance of the network.
     public float4 volScaleParams;            // [352] x=densityScale, y=radianceScale, z=emissionStrength, w=powderStrength
     public float4 volAlbedoPhaseG1;          // [368] xyz = albedo, w = phaseG1
-    public float4 volSunDirPhaseG2;          // [384] xyz = sunDir, w = phaseG2
+    public float4 volSunDirPhaseG2;          // [384] xyz = sunDir (unit length), w = phaseG2
     public float4 volSunColorBlend;          // [400] xyz = sunColor, w = phaseBlend
     public float4 volAmbientSdfScale;        // [416] xyz = ambientColor, w = sdfScale
     public float4 surfParams;                // [432] x=overRelaxOmega, y=hitEpsilon, z=normalEps, w=transmittanceThreshold
@@ -231,6 +237,38 @@ public struct CynrmDda {
 public float3 cynrmWorldToNorm(float3 worldPos, float3 boxMin, float3 boxMax) {
     float3 ext = max(boxMax - boxMin, float3(1e-8));
     return clamp((worldPos - boxMin) / ext, float3(0.0), float3(1.0));
+}
+
+// Trilinear read of a light grid at the normalized position `u`, mirrors cynrm::sampleLightGrid().
+public float cynrmSampleLightGrid(StructuredBuffer<float> grid, float3 u) {
+    float3 g = clamp(u, float3(0.0), float3(1.0)) * float(CYNRM_LIGHT_GRID_DIM - 1u);
+    uint3 c = min(uint3(g), uint3(CYNRM_LIGHT_GRID_DIM - 2u));
+    float3 f = g - float3(c);
+    uint i = (c.z * CYNRM_LIGHT_GRID_DIM + c.y) * CYNRM_LIGHT_GRID_DIM + c.x;
+    uint dy = CYNRM_LIGHT_GRID_DIM;
+    uint dz = CYNRM_LIGHT_GRID_DIM * CYNRM_LIGHT_GRID_DIM;
+    float4 a = float4(grid[i], grid[i + dy], grid[i + dz], grid[i + dz + dy]);
+    float4 b = float4(grid[i + 1u], grid[i + dy + 1u], grid[i + dz + 1u], grid[i + dz + dy + 1u]);
+    float4 x = lerp(a, b, f.x);
+    float2 y = lerp(x.xz, x.yw, f.y);
+    return lerp(y.x, y.y, f.z);
+}
+
+// Radiance scattered towards the viewer, mirrors cynrm::scatteredLight().
+public float3 cynrmScatteredLight(CynrmRaymarchParams p, float opticalDepth, float density, float height) {
+    float ms = 0.0;
+    float a = 1.0;
+    float b = 1.0;
+    for (int oct = 0; oct < 4; ++oct) {
+        ms += a * exp(-opticalDepth * b);
+        a *= 0.52;
+        b *= 0.48;
+    }
+    ms *= 0.58;
+    float powder = 1.0 - p.volScaleParams.w * exp(-opticalDepth * 2.2);
+    float heightGrad = clamp((height * 2.0 - 1.0 + 0.55) / 1.15, 0.15, 1.0);
+    return p.volSunColorBlend.xyz * (ms * powder)
+         + p.volAmbientSdfScale.xyz * ((0.45 + 0.55 * heightGrad) * exp(-density * 0.65));
 }
 
 public float4 cynrmMulPrevViewProj(CynrmRaymarchParams p, float4 v) {

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -84,7 +85,10 @@ public:
                                                    cynnl::CpuPrecisionMode precision = cynnl::CpuPrecisionMode::Fp16Emulated) const;
 
 private:
+    struct LightDensity; // built by the first render that needs it, shared by the copies of the session
+
     NrmAsset asset_{};
+    std::shared_ptr<LightDensity> lightDensity_;
 };
 
 // Image quality & visualization utilities

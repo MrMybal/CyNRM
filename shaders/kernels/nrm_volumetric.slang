@@ -17,6 +17,7 @@ import cynrm;
 [[vk::binding(3, 0)]] RWStructuredBuffer<float4> gOutRadTrans;
 [[vk::binding(4, 0)]] RWStructuredBuffer<float4> gOutCompositedDepth;
 [[vk::binding(5, 0)]] RWStructuredBuffer<uint> gOutSteps;
+[[vk::binding(6, 0)]] StructuredBuffer<float> gSunDepth; // only read with CYNRM_FLAG_DYNAMIC_LIGHT
 
 // Specialization constants folded at VkPipeline creation so NVIDIA/AMD drivers dead-code-eliminate
 // unused MLP width/output/input/layout variants and size register files strictly for the active preset!
@@ -154,7 +155,7 @@ void mainVolumetric(uint3 tid : SV_DispatchThreadID) {
             : 0.5;
         float tBase = t0 + jitter * stepSize;
 
-        float cosTheta = dot(ray.dir, normalize(p.volSunDirPhaseG2.xyz));
+        float cosTheta = dot(ray.dir, p.volSunDirPhaseG2.xyz);
         float phaseIsoRatio = 4.0 * CYNRM_PI * cynrmDualLobePhase(
             cosTheta, p.volAlbedoPhaseG1.w, p.volSunDirPhaseG2.w, p.volSunColorBlend.w);
         float phaseMod = (p.aabbMinStyle.w < 0.5)
@@ -166,6 +167,7 @@ void mainVolumetric(uint3 tid : SV_DispatchThreadID) {
         float emissionStrength = p.volScaleParams.z;
         float3 albedo = p.volAlbedoPhaseG1.xyz;
         float transThresh = p.surfParams.w;
+        bool relight = (p.flags & CYNRM_FLAG_DYNAMIC_LIGHT) != 0u;
 
         bool useSkip = ((p.flags & CYNRM_FLAG_EMPTY_SPACE_SKIP) != 0u) && (p.occDimX > 0u);
         CynrmDda dda = CynrmDda::begin(ray, boxMin, boxMax,
@@ -204,9 +206,12 @@ void mainVolumetric(uint3 tid : SV_DispatchThreadID) {
                 float stepTrans = exp(-sigma * dt);
                 float alpha = 1.0 - stepTrans;
 
-                float3 rad = max(float3(0.0), sampleOut.yzw) * radianceScale;
-                rad = rad * albedo * phaseMod;
-                if (emissionStrength > 0.0) {
+                float3 rad = max(float3(0.0), sampleOut.yzw);
+                if (relight) {
+                    rad = cynrmScatteredLight(p, cynrmSampleLightGrid(gSunDepth, u) * densityScale, sampleOut.x, u.y);
+                }
+                rad = rad * radianceScale * albedo * phaseMod;
+                if (emissionStrength > 0.0 && !relight) {
                     rad += rad * (emissionStrength * dt);
                 }
 

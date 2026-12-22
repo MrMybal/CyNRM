@@ -4,6 +4,7 @@
 #include "cynrm/vk/session_vk.hpp"
 
 #include "cynnl/vk/inline_eval.hpp"
+#include "cynrm/core/lighting.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +19,9 @@ constexpr uint32_t kFlagJitter         = 1u << 1;
 constexpr uint32_t kFlagOverRelax      = 1u << 2;
 constexpr uint32_t kFlagHasSceneDepth  = 1u << 3;
 constexpr uint32_t kFlagHasHistory     = 1u << 4;
+constexpr uint32_t kFlagDynamicLight   = 1u << 5;
+
+constexpr uint64_t kLightGridBytes = sizeof(float) * kLightGridDim * kLightGridDim * kLightGridDim;
 
 std::span<const uint32_t> resolveSpirv(std::string_view name, const IShaderBinarySource* userSource) {
     if (userSource != nullptr) {
@@ -59,6 +63,7 @@ void fillGpuParams(GpuRaymarchParams& dst,
     if (settings.enableOverRelaxation)     flags |= kFlagOverRelax;
     if (hasSceneDepth)                     flags |= kFlagHasSceneDepth;
     if (hasHistory)                        flags |= kFlagHasHistory;
+    if (settings.dynamicLight)             flags |= kFlagDynamicLight;
     dst.flags = flags;
 
     dst.camOriginNear[0] = camera.origin.x;
@@ -94,26 +99,28 @@ void fillGpuParams(GpuRaymarchParams& dst,
     dst.volScaleParams[0] = asset.volumetric.densityScale;
     dst.volScaleParams[1] = asset.volumetric.radianceScale;
     dst.volScaleParams[2] = asset.volumetric.emissionStrength;
-    dst.volScaleParams[3] = asset.volumetric.powderStrength;
+    const VolumetricLight light = settings.dynamicLight.value_or(bakedLight(asset.volumetric));
+    const Vec3 sunDir = normalize(light.sunDir);
+    dst.volScaleParams[3] = light.powderStrength;
 
     dst.volAlbedoPhaseG1[0] = asset.volumetric.albedo.x;
     dst.volAlbedoPhaseG1[1] = asset.volumetric.albedo.y;
     dst.volAlbedoPhaseG1[2] = asset.volumetric.albedo.z;
     dst.volAlbedoPhaseG1[3] = asset.volumetric.phaseG1;
 
-    dst.volSunDirPhaseG2[0] = asset.volumetric.sunDir.x;
-    dst.volSunDirPhaseG2[1] = asset.volumetric.sunDir.y;
-    dst.volSunDirPhaseG2[2] = asset.volumetric.sunDir.z;
+    dst.volSunDirPhaseG2[0] = sunDir.x;
+    dst.volSunDirPhaseG2[1] = sunDir.y;
+    dst.volSunDirPhaseG2[2] = sunDir.z;
     dst.volSunDirPhaseG2[3] = asset.volumetric.phaseG2;
 
-    dst.volSunColorBlend[0] = asset.volumetric.sunColor.x;
-    dst.volSunColorBlend[1] = asset.volumetric.sunColor.y;
-    dst.volSunColorBlend[2] = asset.volumetric.sunColor.z;
+    dst.volSunColorBlend[0] = light.sunColor.x;
+    dst.volSunColorBlend[1] = light.sunColor.y;
+    dst.volSunColorBlend[2] = light.sunColor.z;
     dst.volSunColorBlend[3] = asset.volumetric.phaseBlend;
 
-    dst.volAmbientSdfScale[0] = asset.volumetric.ambientColor.x;
-    dst.volAmbientSdfScale[1] = asset.volumetric.ambientColor.y;
-    dst.volAmbientSdfScale[2] = asset.volumetric.ambientColor.z;
+    dst.volAmbientSdfScale[0] = light.ambientColor.x;
+    dst.volAmbientSdfScale[1] = light.ambientColor.y;
+    dst.volAmbientSdfScale[2] = light.ambientColor.z;
     dst.volAmbientSdfScale[3] = asset.surface.sdfScale;
 
     dst.surfParams[0] = asset.surface.overRelaxOmega;
@@ -168,11 +175,14 @@ struct VkNrmSession::Impl {
     cynnl::vk::DescriptorArena arena;
     cynnl::vk::ComputeKernel raymarchKernel;
     cynnl::vk::ComputeKernel temporalKernel;
+    cynnl::vk::ComputeKernel sunDepthKernel; // only with VkNrmSessionCreateInfo::dynamicLighting
 
     // GPU buffers
     cynnl::vk::GpuBuffer paramsBuf;         // HOST_VISIBLE, maxFramesInFlight * paramsStride
     cynnl::vk::GpuBuffer occGridBuf;        // DEVICE_LOCAL, skip distances of the grid, padded to 4 bytes
     cynnl::vk::GpuBuffer dummyDepthBuf;     // DEVICE_LOCAL, 4 bytes
+    cynnl::vk::GpuBuffer lightDensityBuf;   // DEVICE_LOCAL, buildLightDensity()
+    cynnl::vk::GpuBuffer sunDepthBuf;       // DEVICE_LOCAL, written by sunDepthKernel
     cynnl::vk::GpuBuffer workRadTransBuf;   // float4[maxW * maxH]
     cynnl::vk::GpuBuffer workCompDepthBuf;  // float4[maxW * maxH]
     cynnl::vk::GpuBuffer workStepsBuf;      // uint32[maxW * maxH]
@@ -186,8 +196,32 @@ struct VkNrmSession::Impl {
     uint32_t lastWorkW = 0;
     uint32_t lastWorkH = 0;
 
+    LightGrid lightDensity; // empty without dynamicLighting
+
     uint64_t occGridAlignedBytes = 0;
     uint64_t netUploadStagingBytes = 0;
+
+    // Staging bytes of everything but the network: skip distances, then the light density.
+    [[nodiscard]] uint64_t gridStagingBytes() const noexcept {
+        return occGridAlignedBytes + (lightDensity.empty() ? 0ull : kLightGridBytes);
+    }
+    void writeGridStaging(uint8_t* dst) const {
+        std::memset(dst, 0, static_cast<size_t>(occGridAlignedBytes));
+        std::memcpy(dst, asset.occupancyGrid.skipDistances().data(), asset.occupancyGrid.byteSize());
+        if (!lightDensity.empty()) {
+            std::memcpy(dst + occGridAlignedBytes, lightDensity.data(), static_cast<size_t>(kLightGridBytes));
+        }
+    }
+    void recordGridUpload(VkCommandBuffer cmd, VkBuffer staging, uint64_t offset) const {
+        const VkBufferCopy occ{offset, 0, occGridAlignedBytes};
+        ctx.table().vkCmdCopyBuffer(cmd, staging, occGridBuf.handle(), 1, &occ);
+        if (!lightDensity.empty()) {
+            const VkBufferCopy density{offset + occGridAlignedBytes, 0, kLightGridBytes};
+            ctx.table().vkCmdCopyBuffer(cmd, staging, lightDensityBuf.handle(), 1, &density);
+        }
+        ctx.table().vkCmdFillBuffer(cmd, dummyDepthBuf.handle(), 0, 16, 0x47C35000u); // 100000.0f
+        ctx.barrierTransferToCompute(cmd);
+    }
 };
 
 VkNrmSession::VkNrmSession() = default;
@@ -312,7 +346,7 @@ Result<VkNrmSession> VkNrmSession::create(const cynnl::vk::VkContext& ctx,
     cynnl::vk::ComputeKernelDesc kDesc{};
     kDesc.spirv = mainSpv;
     kDesc.entryPoint = mainEntry;
-    kDesc.storageBufferCount = 6u;
+    kDesc.storageBufferCount = asset.mode == NrmMode::Volumetric ? 7u : 6u;
     kDesc.pushConstantBytes = 0u;
     kDesc.specializationConstants = specConsts;
     auto kRes = cynnl::vk::ComputeKernel::create(ctx, kDesc);
@@ -336,6 +370,38 @@ Result<VkNrmSession> VkNrmSession::create(const cynnl::vk::VkContext& ctx,
             return tkRes.status();
         }
         impl->temporalKernel = std::move(tkRes.value());
+    }
+
+    if (info.dynamicLighting) {
+        if (asset.mode != NrmMode::Volumetric) {
+            return Status::error(StatusCode::InvalidArgument, "dynamicLighting is for volumetric assets only");
+        }
+        auto sunSpv = resolveSpirv("nrm_sun_depth", info.shaderSource);
+        if (sunSpv.empty()) {
+            return Status::error(StatusCode::InvalidArgument, "Missing SPIR-V for nrm_sun_depth");
+        }
+        cynnl::vk::ComputeKernelDesc skDesc{};
+        skDesc.spirv = sunSpv;
+        skDesc.entryPoint = "mainSunDepth";
+        skDesc.storageBufferCount = 3u;
+        auto skRes = cynnl::vk::ComputeKernel::create(ctx, skDesc);
+        if (!skRes.ok()) {
+            return skRes.status();
+        }
+        impl->sunDepthKernel = std::move(skRes.value());
+
+        auto density = buildLightDensity(asset);
+        if (!density.ok()) {
+            return density.status();
+        }
+        impl->lightDensity = std::move(density.value());
+        for (auto* buf : {&impl->lightDensityBuf, &impl->sunDepthBuf}) {
+            auto bufRes = cynnl::vk::GpuBuffer::create(
+                ctx, kLightGridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (!bufRes.ok()) return bufRes.status();
+            *buf = std::move(bufRes.value());
+        }
     }
 
     // 3. DescriptorArena (for GPUs without push descriptors, harmless otherwise)
@@ -416,23 +482,20 @@ Result<VkNrmSession> VkNrmSession::create(const cynnl::vk::VkContext& ctx,
         if (!upNet.ok()) {
             return upNet;
         }
-        // Upload the skip distances of the occupancy grid + dummy depth
-        std::vector<uint8_t> occPad(static_cast<size_t>(session.impl_->occGridAlignedBytes), 0u);
-        std::memcpy(occPad.data(), asset.occupancyGrid.skipDistances().data(), asset.occupancyGrid.byteSize());
+        const uint64_t gridBytes = session.impl_->gridStagingBytes();
+        std::vector<uint8_t> grids(static_cast<size_t>(gridBytes));
+        session.impl_->writeGridStaging(grids.data());
 
         auto stgRes = cynnl::vk::GpuBuffer::create(
-            ctx, session.impl_->occGridAlignedBytes,
+            ctx, gridBytes,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (!stgRes.ok()) return stgRes.status();
         auto stg = std::move(stgRes.value());
-        if (auto st = stg.uploadHost(occPad.data(), occPad.size()); !st.ok()) return st;
+        if (auto st = stg.uploadHost(grids.data(), grids.size()); !st.ok()) return st;
 
         auto subSt = cynnl::vk::submitOneShot(ctx, info.uploadQueue, info.uploadCmdPool, [&](VkCommandBuffer cmd) {
-            VkBufferCopy cp{0, 0, session.impl_->occGridAlignedBytes};
-            ctx.table().vkCmdCopyBuffer(cmd, stg.handle(), session.impl_->occGridBuf.handle(), 1, &cp);
-            ctx.table().vkCmdFillBuffer(cmd, session.impl_->dummyDepthBuf.handle(), 0, 16, 0x47C35000u); // 100000.0f
-            ctx.barrierTransferToCompute(cmd);
+            session.impl_->recordGridUpload(cmd, stg.handle(), 0ull);
         });
         if (!subSt.ok()) return subSt;
     }
@@ -455,7 +518,7 @@ void VkNrmSession::resetTemporalHistory() noexcept {
 
 uint64_t VkNrmSession::uploadStagingBytes() const noexcept {
     if (!impl_) return 0;
-    return impl_->netUploadStagingBytes + impl_->occGridAlignedBytes;
+    return impl_->netUploadStagingBytes + impl_->gridStagingBytes();
 }
 
 Status VkNrmSession::recordUploadAsset(VkCommandBuffer cmd, const cynnl::vk::StagingRange& staging) {
@@ -471,14 +534,8 @@ Status VkNrmSession::recordUploadAsset(VkCommandBuffer cmd, const cynnl::vk::Sta
         return st;
     }
 
-    uint8_t* occDst = static_cast<uint8_t*>(staging.mapped) + impl_->netUploadStagingBytes;
-    std::memset(occDst, 0, static_cast<size_t>(impl_->occGridAlignedBytes));
-    std::memcpy(occDst, impl_->asset.occupancyGrid.skipDistances().data(), impl_->asset.occupancyGrid.byteSize());
-
-    VkBufferCopy cp{staging.buffer.offset + impl_->netUploadStagingBytes, 0, impl_->occGridAlignedBytes};
-    impl_->ctx.table().vkCmdCopyBuffer(cmd, staging.buffer.buffer, impl_->occGridBuf.handle(), 1, &cp);
-    impl_->ctx.table().vkCmdFillBuffer(cmd, impl_->dummyDepthBuf.handle(), 0, 16, 0x47C35000u);
-    impl_->ctx.barrierTransferToCompute(cmd);
+    impl_->writeGridStaging(static_cast<uint8_t*>(staging.mapped) + impl_->netUploadStagingBytes);
+    impl_->recordGridUpload(cmd, staging.buffer.buffer, staging.buffer.offset + impl_->netUploadStagingBytes);
     return Status::success();
 }
 
@@ -493,6 +550,11 @@ Status VkNrmSession::recordVolumetric(VkCommandBuffer cmd,
     }
     if (width == 0 || height == 0 || width > impl_->maxWidth || height > impl_->maxHeight) {
         return Status::error(StatusCode::OutOfRange, "Requested resolution exceeds session maxWidth/maxHeight");
+    }
+
+    if (settings.dynamicLight && impl_->lightDensity.empty()) {
+        return Status::error(StatusCode::InvalidArgument,
+            "RaymarchSettings::dynamicLight needs a session created with VkNrmSessionCreateInfo::dynamicLighting");
     }
 
     const uint32_t scale = std::max<uint32_t>(static_cast<uint32_t>(settings.resolutionScale), 1u);
@@ -512,14 +574,30 @@ Status VkNrmSession::recordVolumetric(VkCommandBuffer cmd,
 
     impl_->ctx.barrierHostToCompute(cmd);
 
+    if (settings.dynamicLight) {
+        const std::array<cynnl::vk::BufferSlice, 3> sBufs = {
+            impl_->paramsBuf.slice(pOff, sizeof(GpuRaymarchParams)),
+            impl_->lightDensityBuf.slice(0, kLightGridBytes),
+            impl_->sunDepthBuf.slice(0, kLightGridBytes)
+        };
+        impl_->ctx.barrierComputeToCompute(cmd); // a previous render may still read the sun depth
+        if (auto st = impl_->sunDepthKernel.bind(cmd, sBufs, nullptr, 0, &impl_->arena); !st.ok()) {
+            return st;
+        }
+        constexpr uint32_t kGroups = kLightGridDim / 4u;
+        impl_->sunDepthKernel.dispatch(cmd, kGroups, kGroups, kGroups);
+        impl_->ctx.barrierComputeToCompute(cmd);
+    }
+
     const cynnl::vk::BufferSlice depthSlice = hasDepth ? sceneDepthBuf : impl_->dummyDepthBuf.slice(0, 16);
-    const std::array<cynnl::vk::BufferSlice, 6> bufs = {
+    const std::array<cynnl::vk::BufferSlice, 7> bufs = {
         impl_->paramsBuf.slice(pOff, sizeof(GpuRaymarchParams)),
         impl_->occGridBuf.slice(0, impl_->occGridAlignedBytes),
         depthSlice,
         impl_->workRadTransBuf.slice(0, static_cast<uint64_t>(workW) * workH * 16ull),
         impl_->workCompDepthBuf.slice(0, static_cast<uint64_t>(workW) * workH * 16ull),
-        impl_->workStepsBuf.slice(0, static_cast<uint64_t>(workW) * workH * 4ull)
+        impl_->workStepsBuf.slice(0, static_cast<uint64_t>(workW) * workH * 4ull),
+        settings.dynamicLight ? impl_->sunDepthBuf.slice(0, kLightGridBytes) : impl_->dummyDepthBuf.slice(0, 16)
     };
 
     if (auto st = impl_->raymarchKernel.bind(cmd, bufs, nullptr, 0, &impl_->arena); !st.ok()) {

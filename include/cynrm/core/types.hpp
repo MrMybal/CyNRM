@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
 namespace cynrm {
 
@@ -205,12 +206,27 @@ struct VolumetricParams {
     float phaseG1 = 0.65f;              // Forward scattering lobe (Henyey-Greenstein)
     float phaseG2 = -0.25f;             // Back-scattering lobe
     float phaseBlend = 0.72f;           // Mix between g1 and g2
+    // Light the radiance of the volume was baked with. The baked light cannot change any more: only
+    // sunDir still has an effect, on the phase function. To relight the volume, set
+    // RaymarchSettings::dynamicLight (bakedLight() gives this light).
     float powderStrength = 0.45f;       // Beer-Powder edge silver-lining strength (clouds)
     Vec3 sunDir{0.57735f, 0.65f, 0.494f};
     Vec3 sunColor{2.4f, 2.25f, 2.0f};
     Vec3 ambientColor{0.32f, 0.40f, 0.56f};
     uint32_t viewDependent = 0;         // 0: 3D pos only, 1: 3D pos + SH2(viewDir)
 };
+
+// Light of a volume computed at render time (see RaymarchSettings::dynamicLight and lighting.hpp).
+struct VolumetricLight {
+    Vec3 sunDir{0.57735f, 0.65f, 0.494f}; // towards the sun, any length
+    Vec3 sunColor{2.4f, 2.25f, 2.0f};
+    Vec3 ambientColor{0.32f, 0.40f, 0.56f};
+    float powderStrength = 0.45f;         // Beer-Powder edge silver-lining strength
+};
+
+[[nodiscard]] inline VolumetricLight bakedLight(const VolumetricParams& p) noexcept {
+    return {p.sunDir, p.sunColor, p.ambientColor, p.powderStrength};
+}
 
 struct SurfaceParams {
     float sdfScale = 2.0f;              // Multiplier mapping network out[0] to world signed distance
@@ -276,6 +292,10 @@ struct RaymarchSettings {
     float bilateralNormalSigma = 0.25f;
     Vec3 backgroundColor{0.18f, 0.28f, 0.46f}; // Sky gradient base for standalone preview
     Vec3 backgroundHorizon{0.58f, 0.70f, 0.85f};
+    // Mode 1: light the volume with this light instead of the baked radiance. Only the density of the
+    // volume is used, so baked emission (fire) is not shown. May change every frame. A VkNrmSession
+    // must be created with VkNrmSessionCreateInfo::dynamicLighting.
+    std::optional<VolumetricLight> dynamicLight;
 };
 
 // Mode 1 step length of a ray that crosses the box over `segmentLength` (> 0). maxSteps steps always

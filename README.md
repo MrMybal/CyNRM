@@ -5,6 +5,7 @@
 It accelerates the two core real-time neural raymarching workloads using a conservative **`OccupancyMajorantGrid3D` (3D Amanatides-Woo DDA)**, **Blue-Noise / IGN temporal jitter**, **Half/Quarter-Resolution Temporal Reprojection + Depth-Aware Bilateral Upsampling**, **Early-Z scene depth clipping**, and in-register **`CyNNL 0.4.0` `cynnlEvalInline` via `VK_KHR_buffer_device_address` (`CynnlInlineAddresses`)**:
 
 1. **Mode 1 — `NeuralVolumetrics`**: **40×–90×** compression vs dense `128³` FP16 4-channel volumes (**137×–723×** vs `256³` FP16) using `MultiResHashGrid3D + Tiny MLP` predicting extinction density $\sigma(p)$ + albedo/emission + pre-integrated multi-octave multiple scattering (no secondary shadow marches needed; renders at **0.43–0.53 ms at 1080p** and **0.70–0.79 ms at 1440p** on RTX 3090).
+   The baked light can be replaced by a **dynamic light** computed from the density alone (`RaymarchSettings::dynamicLight`: sun direction, sun and ambient colours, powder), for example for a day cycle.
 2. **Mode 2 — `NeuralSurfaceRaymarch`**: Accelerated **Over-Relaxed Sphere Tracing** ($\omega \in [1.0, 1.6]$ with Keinert et al. safe rollback), `OccupancyMajorantGrid3D` empty-space skipping, Early-Z depth clipping, secant/bisection refinement, and 4-point tetrahedral normals outputting G-Buffer data (`hitDepth`, `worldNormal`, `hitMask`).
 
 ---

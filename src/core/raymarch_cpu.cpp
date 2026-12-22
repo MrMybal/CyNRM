@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "cynrm/core/raymarch_cpu.hpp"
+#include "cynrm/core/lighting.hpp"
 
 #include "cynnl/core/thread_pool.hpp"
 
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <numeric>
 
 namespace cynrm {
@@ -29,6 +31,7 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
     uint32_t width, uint32_t height,
     const RaymarchSettings& settings,
     SceneDepthView sceneDepth,
+    const LightGrid& lightDensity, // empty when settings.dynamicLight is not set
     EvalFn&& evalSample)
 {
     VolumetricFrameOutput out;
@@ -41,7 +44,10 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
 
     const float diag = length(aabb.extent());
     const int maxSamples = static_cast<int>(std::clamp(settings.maxSteps, 1u, 1u << 30));
-    const Vec3 sunDir = normalize(vp.sunDir);
+    const bool relight = settings.dynamicLight.has_value();
+    const VolumetricLight light = settings.dynamicLight.value_or(bakedLight(vp));
+    const Vec3 sunDir = normalize(light.sunDir);
+    const LightGrid sunDepth = relight ? buildSunDepth(lightDensity, aabb, sunDir) : LightGrid{};
     const bool useSkip = settings.enableEmptySpaceSkipping && occGrid != nullptr && occGrid->valid();
 
     std::vector<uint64_t> rowSteps(height, 0u);
@@ -99,13 +105,12 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
                                 const float stepTrans = std::exp(-sigma * dt);
                                 const float alpha = 1.0f - stepTrans;
 
-                                Vec3 rad{
-                                    std::max(0.0f, sampleOut[1]) * vp.radianceScale,
-                                    std::max(0.0f, sampleOut[2]) * vp.radianceScale,
-                                    std::max(0.0f, sampleOut[3]) * vp.radianceScale
-                                };
-                                rad = rad * vp.albedo * phaseMod;
-                                if (vp.emissionStrength > 0.0f) {
+                                Vec3 rad = relight
+                                    ? scatteredLight(light, sampleLightGrid(sunDepth, u) * vp.densityScale,
+                                                     std::max(0.0f, sampleOut[0]), u.y)
+                                    : maxVec({sampleOut[1], sampleOut[2], sampleOut[3]}, {0.0f, 0.0f, 0.0f});
+                                rad = rad * vp.radianceScale * vp.albedo * phaseMod;
+                                if (vp.emissionStrength > 0.0f && !relight) {
                                     rad += rad * (vp.emissionStrength * dt);
                                 }
 
@@ -346,6 +351,7 @@ VolumetricFrameOutput renderDenseVolumeCpu(const DenseVolume3D& vol,
 {
     return raymarchVolumetricGeneric(
         vol.aabb, vol.volumetric, occGrid, camera, width, height, settings, sceneDepth,
+        settings.dynamicLight ? buildLightDensity(vol) : LightGrid{},
         [&](const Vec3& u, const Vec3&, float* outCh) {
             vol.sampleTrilinear(u, outCh);
         });
@@ -366,12 +372,18 @@ SurfaceFrameOutput renderDenseSdfCpu(const DenseVolume3D& sdfVol,
         });
 }
 
+struct CpuNrmSession::LightDensity {
+    std::once_flag once;
+    LightGrid grid = LightGrid(static_cast<size_t>(kLightGridDim) * kLightGridDim * kLightGridDim, 0.0f);
+};
+
 Result<CpuNrmSession> CpuNrmSession::create(NrmAsset asset) {
     if (!asset.valid()) {
         return Status::error(StatusCode::InvalidArgument, "Invalid NrmAsset for CpuNrmSession");
     }
     CpuNrmSession sess;
     sess.asset_ = std::move(asset);
+    sess.lightDensity_ = std::make_shared<LightDensity>();
     return sess;
 }
 
@@ -384,11 +396,19 @@ VolumetricFrameOutput CpuNrmSession::renderVolumetric(const CameraParams& camera
     const auto& net = *asset_.network;
     const uint32_t inDim = net.inputDim();
     const bool useDir = (inDim >= 6u);
+    if (settings.dynamicLight) {
+        std::call_once(lightDensity_->once, [this]() {
+            if (auto grid = buildLightDensity(asset_); grid.ok()) {
+                lightDensity_->grid = std::move(grid.value());
+            }
+        });
+    }
 
     // Each worker thread gets its own zero-allocation CpuInferWorkspace!
     // We use a thread_local workspace keyed by network pointer / dims for reentrant zero-alloc eval.
     return raymarchVolumetricGeneric(
         asset_.aabb, asset_.volumetric, &asset_.occupancyGrid, camera, width, height, settings, sceneDepth,
+        lightDensity_->grid,
         [&](const Vec3& u, const Vec3& rayDir, float* outCh) {
             thread_local const cynnl::CpuNetwork* tlNet = nullptr;
             thread_local cynnl::CpuInferWorkspace tlWs;

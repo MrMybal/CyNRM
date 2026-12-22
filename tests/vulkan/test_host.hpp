@@ -22,7 +22,8 @@ inline cynnl::vk::HeadlessHost& sharedHost() {
 }
 
 inline vk::VkNrmSession makeSession(const NrmAsset& asset, uint32_t maxWidth, uint32_t maxHeight,
-                                    cynnl::ExecutionBackend backend = cynnl::ExecutionBackend::Auto) {
+                                    cynnl::ExecutionBackend backend = cynnl::ExecutionBackend::Auto,
+                                    bool dynamicLighting = false) {
     auto& host = sharedHost();
     vk::VkNrmSessionCreateInfo ci{};
     ci.maxWidth = maxWidth;
@@ -30,6 +31,7 @@ inline vk::VkNrmSession makeSession(const NrmAsset& asset, uint32_t maxWidth, ui
     ci.inferBackend = backend;
     ci.uploadQueue = host.queue();
     ci.uploadCmdPool = host.commandPool();
+    ci.dynamicLighting = dynamicLighting;
     auto res = vk::VkNrmSession::create(host.ctx(), asset, ci);
     REQUIRE(res.ok());
     return std::move(res.value());

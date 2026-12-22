@@ -56,6 +56,7 @@ add_library(cynrm_core STATIC
     src/core/config.cpp
     src/core/occupancy_grid.cpp
     src/core/format.cpp
+    src/core/lighting.cpp
     src/core/procedural.cpp
     src/core/raymarch_cpu.cpp
 )
@@ -128,6 +129,7 @@ if(CYNRM_BUILD_TESTS)
         tests/cpu/main.cpp
         tests/cpu/test_format_and_grid.cpp
         tests/cpu/test_raymarch_and_bake_cpu.cpp
+        tests/cpu/test_dynamic_light.cpp
         tests/cpu/test_occupancy_dda.cpp
         tests/cpu/test_volumetric_march.cpp
     )

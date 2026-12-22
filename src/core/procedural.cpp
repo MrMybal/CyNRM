@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "cynrm/core/procedural.hpp"
+#include "cynrm/core/lighting.hpp"
 
 #include "cynnl/core/thread_pool.hpp"
 
@@ -283,11 +284,9 @@ DenseVolume3D generateCumulusCloud(uint32_t resolution, const Vec3& sunDirIn, ui
     });
 
     // Pass 2: pre-integrated multi-octave multiple scattering light march toward sunDir
-    const Vec3 sunDir = vol.volumetric.sunDir;
-    const Vec3 sunColor = vol.volumetric.sunColor;
-    const Vec3 ambColor = vol.volumetric.ambientColor;
+    const VolumetricLight sun = bakedLight(vol.volumetric);
+    const Vec3 sunDir = sun.sunDir;
     const float densityScale = vol.volumetric.densityScale;
-    const float powderStrength = vol.volumetric.powderStrength;
 
     cynnl::parallelFor(resolution, [&](uint32_t z0, uint32_t z1, uint32_t) {
         for (uint32_t z = z0; z < z1; ++z) {
@@ -321,24 +320,8 @@ DenseVolume3D generateCumulusCloud(uint32_t resolution, const Vec3& sunDirIn, ui
                         stepLen *= 1.22f;
                     }
 
-                    // Multi-octave multiple scattering approximation (OzVolumes / Schneider)
-                    float ms = 0.0f;
-                    float a = 1.0f;
-                    float b = 1.0f;
-                    for (int oct = 0; oct < 4; ++oct) {
-                        ms += a * std::exp(-opticalDepth * b);
-                        a *= 0.52f;
-                        b *= 0.48f;
-                    }
-                    ms *= 0.58f; // normalize energy
-
-                    // Beer-Powder dark-edge silver lining modulation
-                    const float powder = 1.0f - powderStrength * std::exp(-opticalDepth * 2.2f);
-                    const float heightGrad = std::clamp((wy + 0.55f) / 1.15f, 0.15f, 1.0f);
-
                     // Pre-integrated scattered radiance stored in channels 1..3
-                    const Vec3 light = sunColor * (ms * powder)
-                                     + ambColor * (0.45f + 0.55f * heightGrad) * std::exp(-dLocal * 0.65f);
+                    const Vec3 light = scatteredLight(sun, opticalDepth, dLocal, uy);
 
                     vol.at(x, y, z, 1u) = light.x;
                     vol.at(x, y, z, 2u) = light.y;

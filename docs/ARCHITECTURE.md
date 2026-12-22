@@ -17,6 +17,7 @@ CyNRM/
 │   ├── core/
 │   │   ├── types.hpp                        # Vec/Mat/Aabb/Ray, NrmMode, QualityPreset, Camera, Params
 │   │   ├── occupancy_grid.hpp               # OccupancyMajorantGrid3D (32^3/64^3, 1B/voxel, conservative DDA)
+│   │   ├── lighting.hpp                     # Dynamic light of Mode 1 (light grid, scattering formula)
 │   │   ├── format.hpp                       # .cynrm v1 binary format (64B header + CRC32 + META/OCCG/CYNN)
 │   │   ├── procedural.hpp                   # DenseVolume3D + Cumulus Cloud / Smoke+Fire / Organic Arch SDF
 │   │   ├── raymarch_cpu.hpp                 # Reference CPU raymarcher (Dense GT + CpuNrmSession, PSNR/SSIM, PPM)
@@ -31,6 +32,7 @@ CyNRM/
 │   │   └── cynrm.slang                      # Public Slang module (DDA, Beer-Lambert, HG phase, Over-Relaxed SDF)
 │   └── kernels/
 │       ├── nrm_volumetric.slang             # Mode 1 compute shader (FP16 / DP4a / CoopVec via BDA)
+│       ├── nrm_sun_depth.slang              # Mode 1 dynamic light: density integrated towards the sun
 │       ├── nrm_temporal_upsample.slang      # Reprojection + Depth-Aware Bilateral Upsample + Early-Z Composite
 │       └── nrm_surface.slang                # Mode 2 compute shader (Over-Relaxed Sphere Trace + G-Buffer)
 ├── src/
@@ -38,6 +40,7 @@ CyNRM/
 │   │   ├── config.cpp
 │   │   ├── occupancy_grid.cpp
 │   │   ├── format.cpp
+│   │   ├── lighting.cpp
 │   │   ├── procedural.cpp
 │   │   └── raymarch_cpu.cpp
 │   ├── bake/
@@ -100,7 +103,15 @@ Little-endian, zero Vulkan dependency, strict bounds and IEEE 802.3 CRC32 verifi
   - From a cell of skip distance `n > 0` the ray leaves all the cells less than `n` cells away in one step: a hollow `64^3` volume takes about 2 grid reads per ray instead of 77.
   - `skipDistances()` is what `VkNrmSession` uploads; `CynrmDda` (`cynrm.slang`) is the shader mirror of `traverseDda()`.
 
-## 4. `CyNNL 0.4.0` `cynnlEvalInline` BDA Integration
+## 4. Light of the Volumes (Mode 1)
+
+- **Baked (default)**: channels 1..3 of the network hold the scattered radiance, light included. `sunColor`, `ambientColor` and `powderStrength` of the asset describe the light of the bake; changing them has no effect on the image.
+- **Dynamic** (`RaymarchSettings::dynamicLight`): only the density of the network is used and the light is computed from a `VolumetricLight` that may change every frame. `bakedLight(asset.volumetric)` is the light of the bake.
+  - The density is sampled once on a `32^3` grid. For each render it is integrated from every node towards the sun (`nrm_sun_depth` on the GPU, `buildSunDepth()` on the CPU); a sample of the march reads this optical depth and applies `scatteredLight()`, the formula `generateCumulusCloud()` bakes.
+  - Emission is part of the baked radiance: a fire lit this way shows its smoke only.
+  - `VkNrmSession` needs `VkNrmSessionCreateInfo::dynamicLighting = true`. The `.cynrm` files do not change.
+
+## 5. `CyNNL 0.4.0` `cynnlEvalInline` BDA Integration
 
 - `VkNrmSession` creates `cynnl::vk::VkNetwork` with `VkNetworkCreateInfo::deviceAddressBuffers = true`.
 - Retrieves `InlineEvalDesc` (`makeInlineEvalDesc`) and `InlineInferAddresses` (`inlineInferAddresses`, 88 bytes of 64-bit `VkDeviceAddress` pointers) and uploads a single compact `NrmInlineUniform` buffer (or push-constant/storage block).
