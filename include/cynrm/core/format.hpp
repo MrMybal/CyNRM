@@ -50,6 +50,12 @@ struct SourceVolumeMetadata {
     uint64_t denseFp16Bytes = 0;
 };
 
+// Why a volume cannot be rendered with this box and the parameters of its mode (nullptr: it can).
+// The parameters of the other mode are not read.
+[[nodiscard]] const char* invalidParametersReason(NrmMode mode, const Aabb& aabb,
+                                                  const VolumetricParams& volumetric,
+                                                  const SurfaceParams& surface) noexcept;
+
 struct NrmAsset {
     NrmMode mode = NrmMode::Volumetric;
     QualityPreset preset = QualityPreset::Balanced2x32;
@@ -60,9 +66,9 @@ struct NrmAsset {
     OccupancyMajorantGrid3D occupancyGrid;
     std::shared_ptr<cynnl::CpuNetwork> network;
 
-    [[nodiscard]] bool valid() const noexcept {
-        return network != nullptr && occupancyGrid.valid() && occupancyGrid.mode() == mode;
-    }
+    // Checked: the parameters above, the grid, and the inputs and outputs of the network for this mode.
+    [[nodiscard]] bool valid() const noexcept { return invalidReason() == nullptr; }
+    [[nodiscard]] const char* invalidReason() const noexcept; // nullptr when valid
 };
 
 // Serializes an NrmAsset to a self-contained .cynrm byte image (versioned, IEEE CRC32 protected).

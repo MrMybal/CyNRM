@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <string>
 
 namespace cynrm {
 
@@ -399,7 +400,8 @@ struct CpuNrmSession::LightDensity {
 
 Result<CpuNrmSession> CpuNrmSession::create(NrmAsset asset) {
     if (!asset.valid()) {
-        return Status::error(StatusCode::InvalidArgument, "Invalid NrmAsset for CpuNrmSession");
+        return Status::error(StatusCode::InvalidArgument, 
+                             std::string("Invalid NrmAsset for CpuNrmSession: ") + asset.invalidReason());
     }
     CpuNrmSession sess;
     sess.asset_ = std::move(asset);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "cynrm/core/procedural.hpp"
+#include "cynrm/core/format.hpp"
 #include "cynrm/core/lighting.hpp"
 
 #include "cynnl/core/thread_pool.hpp"
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <string>
 
 namespace cynrm {
 
@@ -558,6 +560,9 @@ Result<DenseVolume3D> loadRawVolumeBin(const std::filesystem::path& path) {
     vol.channels = hdr.channels;
     vol.aabb.minBounds = {hdr.minB[0], hdr.minB[1], hdr.minB[2]};
     vol.aabb.maxBounds = {hdr.maxB[0], hdr.maxB[1], hdr.maxB[2]};
+    if (const char* reason = invalidParametersReason(vol.mode, vol.aabb, vol.volumetric, vol.surface)) {
+        return Status::error(StatusCode::InvalidFormat, std::string("Invalid raw volume: ") + reason);
+    }
 
     const uint64_t count = static_cast<uint64_t>(hdr.dimX) * hdr.dimY * hdr.dimZ * hdr.channels;
     vol.data.resize(static_cast<size_t>(count));

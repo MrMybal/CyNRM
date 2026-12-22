@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 namespace cynrm::vk {
 
@@ -258,7 +259,8 @@ Result<VkNrmSession> VkNrmSession::create(const cynnl::vk::VkContext& ctx,
         return Status::error(StatusCode::InvalidArgument, "VkNrmSession::create: invalid VkContext");
     }
     if (!asset.valid()) {
-        return Status::error(StatusCode::InvalidArgument, "VkNrmSession::create: invalid NrmAsset");
+        return Status::error(StatusCode::InvalidArgument, 
+                             std::string("VkNrmSession::create: invalid NrmAsset: ") + asset.invalidReason());
     }
     if (info.maxWidth == 0 || info.maxHeight == 0) {
         return Status::error(StatusCode::InvalidArgument, "VkNrmSession::create: invalid maxWidth/maxHeight");

@@ -129,6 +129,7 @@ if(CYNRM_BUILD_TESTS)
         tests/cpu/main.cpp
         tests/cpu/test_format_and_grid.cpp
         tests/cpu/test_raymarch_and_bake_cpu.cpp
+        tests/cpu/test_asset_validation.cpp
         tests/cpu/test_dynamic_light.cpp
         tests/cpu/test_occupancy_dda.cpp
         tests/cpu/test_surface_march.cpp

@@ -6,8 +6,10 @@
 #include "cynnl/core/serializer.hpp"
 
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <system_error>
 
 namespace cynrm {
@@ -35,11 +37,86 @@ struct SectionBlob {
     std::vector<uint8_t> data;
 };
 
+// Bounds of the work of one ray, far above any useful value.
+constexpr uint32_t kMaxSurfaceSteps = 4096u;
+constexpr uint32_t kMaxBisectionSteps = 64u;
+
+[[nodiscard]] bool finite(const Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
 } // namespace
+
+const char* invalidParametersReason(NrmMode mode, const Aabb& aabb,
+                                    const VolumetricParams& volumetric,
+                                    const SurfaceParams& surface) noexcept
+{
+    const Vec3 ext = aabb.extent();
+    if (!finite(aabb.minBounds) || !finite(aabb.maxBounds) || !finite(ext)) {
+        return "the bounding box is not finite";
+    }
+    if (!(ext.x > 0.0f && ext.y > 0.0f && ext.z > 0.0f)) {
+        return "the bounding box is empty or inverted";
+    }
+    if (mode == NrmMode::Volumetric) {
+        const VolumetricParams& v = volumetric;
+        if (static_cast<uint32_t>(v.style) > static_cast<uint32_t>(VolumetricStyle::SmokeFire)) {
+            return "unknown volumetric style";
+        }
+        if (!std::isfinite(v.densityScale) || v.densityScale < 0.0f) {
+            return "densityScale must be finite and not negative";
+        }
+        if (!std::isfinite(v.radianceScale) || !std::isfinite(v.emissionStrength) || !std::isfinite(v.powderStrength) ||
+            !finite(v.albedo) || !finite(v.sunDir) || !finite(v.sunColor) || !finite(v.ambientColor)) {
+            return "the light parameters of the volume are not finite";
+        }
+        if (!(std::abs(v.phaseG1) <= 1.0f && std::abs(v.phaseG2) <= 1.0f) || !std::isfinite(v.phaseBlend)) {
+            return "phaseG1 and phaseG2 must be in [-1, 1], and phaseBlend finite";
+        }
+        return nullptr;
+    }
+    if (mode == NrmMode::Surface) {
+        const SurfaceParams& s = surface;
+        if (!std::isfinite(s.sdfScale) || s.sdfScale <= 0.0f) {
+            return "sdfScale must be finite and positive";
+        }
+        if (!std::isfinite(s.overRelaxOmega) || !std::isfinite(s.hitEpsilon) || s.hitEpsilon < 0.0f ||
+            !std::isfinite(s.normalEps) || s.normalEps <= 0.0f) {
+            return "overRelaxOmega, hitEpsilon or normalEps is out of range";
+        }
+        if (s.maxSteps == 0u || s.maxSteps > kMaxSurfaceSteps || s.bisectionSteps > kMaxBisectionSteps) {
+            return "maxSteps must be in [1, 4096] and bisectionSteps in [0, 64]";
+        }
+        return nullptr;
+    }
+    return "unknown mode";
+}
+
+const char* NrmAsset::invalidReason() const noexcept {
+    if (const char* reason = invalidParametersReason(mode, aabb, volumetric, surface)) {
+        return reason;
+    }
+    if (static_cast<uint32_t>(preset) > static_cast<uint32_t>(QualityPreset::Ultra3x64)) {
+        return "unknown quality preset";
+    }
+    if (!occupancyGrid.valid() || occupancyGrid.mode() != mode) {
+        return "the occupancy grid is missing or built for the other mode";
+    }
+    if (network == nullptr) {
+        return "the network is missing";
+    }
+    const uint32_t in = network->inputDim();
+    const uint32_t out = network->outputDim();
+    if (mode == NrmMode::Volumetric ? (out != 4u || (in != 3u && in != 6u)) : (out != 1u || in != 3u)) {
+        return "the network does not have the inputs and outputs of this mode";
+    }
+    return nullptr;
+}
 
 Result<std::vector<uint8_t>> serializeNrmAsset(const NrmAsset& asset, bool compactForInference) {
     if (!asset.valid()) {
-        return Status::error(StatusCode::InvalidArgument, "Cannot serialize invalid NrmAsset");
+        return Status::error(StatusCode::InvalidArgument,
+                             std::string("Cannot serialize invalid NrmAsset: ") + asset.invalidReason());
     }
 
     // 1. META section
@@ -245,7 +322,7 @@ Result<NrmAsset> deserializeNrmAsset(std::span<const uint8_t> bytes) {
     asset.network = std::make_shared<cynnl::CpuNetwork>(std::move(netRes.value()));
 
     if (!asset.valid()) {
-        return Status::error(StatusCode::InvalidFormat, "Deserialized NrmAsset failed validation");
+        return Status::error(StatusCode::InvalidFormat, std::string("Invalid CyNRM file: ") + asset.invalidReason());
     }
     return asset;
 }

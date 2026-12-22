@@ -146,6 +146,9 @@ Result<BakeResult> bakeVolumeCpu(const DenseVolume3D& volume, const BakeOptions&
     if (!volume.valid()) {
         return Status::error(StatusCode::InvalidArgument, "Cannot bake invalid DenseVolume3D");
     }
+    if (const char* reason = invalidParametersReason(volume.mode, volume.aabb, volume.volumetric, volume.surface)) {
+        return Status::error(StatusCode::InvalidArgument, std::string("Cannot bake this volume: ") + reason);
+    }
 
     const auto tStart = std::chrono::steady_clock::now();
 
