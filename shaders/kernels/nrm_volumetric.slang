@@ -153,7 +153,6 @@ void mainVolumetric(uint3 tid : SV_DispatchThreadID) {
         float jitter = ((p.flags & CYNRM_FLAG_JITTER) != 0u)
             ? cynrmInterleavedGradientNoise(tid.xy, p.frameIndex)
             : 0.5;
-        float tBase = t0 + jitter * stepSize;
 
         float cosTheta = dot(ray.dir, p.volSunDirPhaseG2.xyz);
         float phaseIsoRatio = 4.0 * CYNRM_PI * cynrmDualLobePhase(
@@ -173,27 +172,35 @@ void mainVolumetric(uint3 tid : SV_DispatchThreadID) {
         CynrmDda dda = CynrmDda::begin(ray, boxMin, boxMax,
             uint3(max(p.occDimX, 1u), max(p.occDimY, 1u), max(p.occDimZ, 1u)), t0, t1);
 
-        // Span being marched: [t0, t1] when !useSkip, else the current cell of the DDA.
+        // Span being marched: everything when !useSkip, else the current cell of the DDA.
         float segStart = t0;
-        float segEnd = useSkip ? t0 : t1;
-        bool marching = true;
+        float segEnd = useSkip ? t0 : 1e30;
 
         // One network evaluation per iteration, so that the rays of a group evaluate together.
         // Contains a SINGLE cynnlEvalInline call site in the entire shader!
         for (int k = 0; k < maxSamples; ++k) {
-            float t = tBase + float(k) * stepSize;
+            // Sample k stands for [t0 + k * stepSize, t0 + (k + 1) * stepSize], cut at t1, and lies
+            // inside it: the lengths of the samples add up to the length of the ray in the box.
+            float sampleStart = t0 + float(k) * stepSize;
+            float dt = min(stepSize, t1 - sampleStart);
+            float t = sampleStart + jitter * dt;
+            bool marching = true;
             while (marching && t >= segEnd) {
-                marching = useSkip && dda.next(gOccGrid, segStart, segEnd);
+                marching = dda.next(gOccGrid, segStart, segEnd);
                 if (marching && t < segStart) {
-                    k = max(k, int(ceil((segStart - tBase) / stepSize)));
-                    t = tBase + float(k) * stepSize;
+                    k = max(k, int(floor((segStart - t0) / stepSize)));
+                    sampleStart = t0 + float(k) * stepSize;
+                    dt = min(stepSize, t1 - sampleStart);
+                    t = sampleStart + jitter * dt;
                 }
             }
-            if (!marching || k >= maxSamples) {
+            if (!marching || k >= maxSamples || dt <= 0.0) {
                 break;
             }
+            if (t < segStart) {
+                continue; // the sample lies in the empty cells before this one
+            }
 
-            float dt = min(stepSize, t1 - t);
             float3 worldPos = ray.origin + ray.dir * t;
             float3 u = cynrmWorldToNorm(worldPos, boxMin, boxMax);
 

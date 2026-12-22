@@ -130,3 +130,36 @@ TEST_CASE("A1 (GPU): the light may change every frame and matches the CPU") {
     REQUIRE((a.ok() && b.ok()));
     CHECK(computeImageQuality(a.value().compositedRgb, b.value().compositedRgb, W, H).psnrDb > 90.0);
 }
+
+TEST_CASE("B2 (GPU): the samples of a ray cover its whole path through the volume") {
+    auto& host = test::sharedHost();
+    constexpr uint32_t W = 32u, H = 32u;
+    const Aabb box = test::cubeBox(1.0f);
+    const NrmAsset asset = test::constantAsset(box, 1.0f, {0.5f, 0.5f, 0.5f}, 0.5f); // optical depth 1 across
+    const CameraParams cam = CameraParams::lookAt({0.4f, 0.3f, 3.0f}, {}, {0.0f, 1.0f, 0.0f}, 40.0f, 1.0f);
+    auto sess = test::makeSession(asset, W, H);
+    for (const uint32_t maxSteps : {8u, 24u}) {
+        for (const bool jitter : {false, true}) {
+            for (const bool skip : {false, true}) {
+                CAPTURE(maxSteps);
+                CAPTURE(jitter);
+                CAPTURE(skip);
+                RaymarchSettings s{};
+                s.maxSteps = maxSteps;
+                s.enableJitter = jitter;
+                s.enableEmptySpaceSkipping = skip;
+                auto f = sess.renderVolumetricSync(host.queue(), host.commandPool(), cam, W, H, s);
+                REQUIRE(f.ok());
+                double worst = 0.0;
+                for (uint32_t i = 0; i < W * H; ++i) {
+                    const Ray ray = cam.generateRay((i % W + 0.5f) / W, (i / W + 0.5f) / H);
+                    float t0 = 0.0f, t1 = 0.0f;
+                    const bool in = intersectRayAabb(ray, box, cam.nearPlane, cam.farPlane, t0, t1);
+                    const double expected = in ? std::exp(-0.5 * (t1 - t0)) : 1.0;
+                    worst = std::max(worst, std::abs(f.value().radianceTransmittance[i].w - expected));
+                }
+                CHECK(worst < 3e-3); // half precision
+            }
+        }
+    }
+}

@@ -75,7 +75,6 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
                     const float jitter = settings.enableJitter
                         ? interleavedGradientNoise(x, y, settings.frameIndex)
                         : 0.5f;
-                    const float tBase = t0 + jitter * stepSize;
                     const float cosTheta = dot(ray.dir, sunDir);
                     const float phaseIsoRatio = 4.0f * 3.14159265358979323846f * dualLobePhase(cosTheta, vp);
                     // Blend isotropic multiple scattering with directional phase lobe
@@ -83,16 +82,21 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
                         ? std::clamp(0.68f + 0.32f * phaseIsoRatio, 0.45f, 1.85f)
                         : 1.0f;
 
-                    int lastK = -1;
+                    // Sample k stands for [t0 + k * stepSize, t0 + (k + 1) * stepSize], cut at t1, and lies
+                    // inside it: the lengths of the samples add up to the length of the ray in the box.
+                    int k = 0;
                     auto integrateSegment = [&](float segStart, float segEnd) -> bool {
-                        const int kMin = static_cast<int>(std::ceil((segStart - tBase) / stepSize));
-                        for (int k = std::max(lastK + 1, kMin); k < maxSamples; ++k) {
-                            const float t = tBase + static_cast<float>(k) * stepSize;
-                            if (t >= segEnd) {
+                        k = std::max(k, static_cast<int>(std::floor((segStart - t0) / stepSize)));
+                        for (; k < maxSamples; ++k) {
+                            const float sampleStart = t0 + static_cast<float>(k) * stepSize;
+                            const float dt = std::min(stepSize, t1 - sampleStart);
+                            const float t = sampleStart + jitter * dt;
+                            if (dt <= 0.0f || t >= segEnd) {
                                 break;
                             }
-                            lastK = k;
-                            const float dt = std::min(stepSize, t1 - t);
+                            if (t < segStart) {
+                                continue;
+                            }
                             const Vec3 worldPos = ray.at(t);
                             const Vec3 u = aabb.worldToNorm(worldPos);
 
@@ -134,7 +138,7 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
                             });
                         localSkipped += ddaStats.cellsSkipped;
                     } else {
-                        integrateSegment(t0, t1);
+                        integrateSegment(t0, std::numeric_limits<float>::infinity());
                     }
                 }
 
