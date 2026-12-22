@@ -75,4 +75,30 @@ inline NrmAsset constantAsset(const Aabb& box, float density, const Vec3& radian
     return a;
 }
 
+// Thin vertical bars that go through the whole box: rays leave it close behind them.
+inline DenseVolume3D thinBars(uint32_t res) {
+    DenseVolume3D v;
+    v.mode = NrmMode::Surface;
+    v.dimX = v.dimY = v.dimZ = res;
+    v.channels = 1u;
+    v.surface.sdfScale = 2.0f;
+    v.data.resize(static_cast<size_t>(res) * res * res);
+    for (uint32_t z = 0; z < res; ++z) {
+        for (uint32_t y = 0; y < res; ++y) {
+            for (uint32_t x = 0; x < res; ++x) {
+                const Vec3 p = v.aabb.normToWorld(Vec3{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)} /
+                                                  static_cast<float>(res - 1u));
+                float d = 1e9f;
+                for (int i = -3; i <= 3; ++i) {
+                    const float dx = p.x - static_cast<float>(i) * 0.25f;
+                    const float dz = p.z - static_cast<float>(i) * 0.1f;
+                    d = std::min(d, std::sqrt(dx * dx + dz * dz) - 0.08f);
+                }
+                v.data[(static_cast<size_t>(z) * res + y) * res + x] = d;
+            }
+        }
+    }
+    return v;
+}
+
 } // namespace cynrm::test

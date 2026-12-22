@@ -4,6 +4,7 @@
 #include "../common/test_assets.hpp"
 #include "test_host.hpp"
 
+#include "cynrm/bake/baker.hpp"
 #include "cynrm/core/raymarch_cpu.hpp"
 
 #include <algorithm>
@@ -161,5 +162,37 @@ TEST_CASE("B2 (GPU): the samples of a ray cover its whole path through the volum
                 CHECK(worst < 3e-3); // half precision
             }
         }
+    }
+}
+
+TEST_CASE("B3 (GPU): over-relaxed steps do not go through a surface at the end of a segment") {
+    auto& host = test::sharedHost();
+    constexpr uint32_t N = 256u;
+    BakeOptions opts{};
+    opts.backend = BakeBackend::Gpu;
+    opts.trainSteps = 500u;
+    opts.batchSize = 8192u;
+    opts.vkDeviceFilter = host.ctx().capabilities().deviceName;
+    auto bake = bakeVolumeGpu(test::thinBars(64u), opts);
+    REQUIRE(bake.ok());
+    const CameraParams cam = CameraParams::lookAt({0.4f, 0.5f, 3.0f}, {}, {0.0f, 1.0f, 0.0f}, 50.0f, 1.0f);
+    auto sess = test::makeSession(bake.value().asset, N, N);
+    for (const bool skip : {false, true}) {
+        CAPTURE(skip);
+        RaymarchSettings s{};
+        s.enableEmptySpaceSkipping = skip;
+        s.enableOverRelaxation = false;
+        auto plain = sess.renderSurfaceSync(host.queue(), host.commandPool(), cam, N, N, s);
+        s.enableOverRelaxation = true;
+        auto relaxed = sess.renderSurfaceSync(host.queue(), host.commandPool(), cam, N, N, s);
+        REQUIRE((plain.ok() && relaxed.ok()));
+        uint32_t missed = 0u;
+        for (size_t i = 0; i < plain.value().hitMask.size(); ++i) {
+            missed += (plain.value().hitMask[i] != 0u && relaxed.value().hitMask[i] == 0u) ? 1u : 0u;
+        }
+        MESSAGE(missed << " of " << plain.value().totalHits << " hits missed, "
+                       << relaxed.value().avgStepsPerPixel << " steps per pixel");
+        CHECK(plain.value().totalHits > 10000u);
+        CHECK(missed * 500u < plain.value().totalHits); // grazing rays
     }
 }

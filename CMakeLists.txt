@@ -131,6 +131,7 @@ if(CYNRM_BUILD_TESTS)
         tests/cpu/test_raymarch_and_bake_cpu.cpp
         tests/cpu/test_dynamic_light.cpp
         tests/cpu/test_occupancy_dda.cpp
+        tests/cpu/test_surface_march.cpp
         tests/cpu/test_volumetric_march.cpp
     )
     target_link_libraries(cynrm-tests-cpu PRIVATE cynrm::core cynrm::bake doctest::doctest)

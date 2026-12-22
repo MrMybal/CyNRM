@@ -179,7 +179,7 @@ void mainSurface(uint3 tid : SV_DispatchThreadID) {
             if (phase == 0u) {
                 bool foundActive = true;
                 while (foundActive && t >= segEnd) {
-                    foundActive = useSkip && dda.next(gOccGrid, segStart, segEnd);
+                    foundActive = useSkip && dda.nextRun(gOccGrid, segStart, segEnd);
                     if (foundActive && segStart > t + 1e-5) {
                         // Jumped across empty cells: reset over-relaxation state
                         t = segStart;
@@ -238,6 +238,10 @@ void mainSurface(uint3 tid : SV_DispatchThreadID) {
                 prevT = t;
                 prevRadius = d;
                 prevStepLen = max(d * omega, hitEps * 0.5);
+                if (t + prevStepLen >= segEnd) {
+                    // No evaluation will check an enlarged step that leaves the segment.
+                    prevStepLen = d;
+                }
                 t += prevStepLen;
             } else if (phase == 1u) {
                 steps += 1u;

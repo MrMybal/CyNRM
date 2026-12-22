@@ -232,6 +232,24 @@ public struct CynrmDda {
         }
         return false;
     }
+
+    // Same as next(), but cells to march that follow each other make one segment.
+    [mutating]
+    public bool nextRun(ByteAddressBuffer skipGrid, out float segStart, out float segEnd) {
+        if (!next(skipGrid, segStart, segEnd)) {
+            return false;
+        }
+        while (guard > 0u && tCurr < tEnd - 1e-7 && all(cell >= int3(0)) && all(cell < dims) &&
+               cynrmLoadOccRaw(skipGrid, uint3(dims), uint3(cell)) == 0u) {
+            float cellStart;
+            float cellEnd;
+            if (!next(skipGrid, cellStart, cellEnd)) {
+                break;
+            }
+            segEnd = cellEnd;
+        }
+        return true;
+    }
 };
 
 public float3 cynrmWorldToNorm(float3 worldPos, float3 boxMin, float3 boxMax) {

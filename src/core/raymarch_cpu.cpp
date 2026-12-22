@@ -267,6 +267,10 @@ SurfaceFrameOutput raymarchSurfaceGeneric(
                             prevT = t;
                             prevRadius = d;
                             prevStepLen = std::max(d * omega, sp.hitEpsilon * 0.5f);
+                            if (t + prevStepLen >= segEnd) {
+                                // No evaluation will check an enlarged step that leaves the segment.
+                                prevStepLen = d;
+                            }
                             t += prevStepLen;
                         }
                         tCursor = t;
@@ -274,11 +278,23 @@ SurfaceFrameOutput raymarchSurfaceGeneric(
                     };
 
                     if (useSkip) {
+                        // Cells that follow each other make one segment.
+                        float segStart = t0;
+                        float segEnd = t0;
+                        bool tracing = true;
                         occGrid->traverseDda(
                             ray, aabb, t0, t1,
                             [&](uint32_t, uint32_t, uint32_t, float cEnter, float cExit, float) -> bool {
-                                return traceSegment(cEnter, cExit);
+                                if (cEnter > segEnd) {
+                                    tracing = traceSegment(segStart, segEnd);
+                                    segStart = cEnter;
+                                }
+                                segEnd = cExit;
+                                return tracing;
                             });
+                        if (tracing) {
+                            traceSegment(segStart, segEnd);
+                        }
                     } else {
                         traceSegment(t0, t1);
                     }
