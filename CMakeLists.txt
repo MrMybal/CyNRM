@@ -82,6 +82,7 @@ endif()
 # ---------------------------------------------------------------------------
 set(_cynrm_bake_sources
     src/bake/baker_cpu.cpp
+    src/bake/training_samples.cpp
 )
 if(CYNRM_ENABLE_VULKAN AND TARGET cynrm::vk AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/bake/baker_gpu.cpp")
     list(APPEND _cynrm_bake_sources src/bake/baker_gpu.cpp)
@@ -134,6 +135,7 @@ if(CYNRM_BUILD_TESTS)
         tests/cpu/test_dynamic_light.cpp
         tests/cpu/test_occupancy_dda.cpp
         tests/cpu/test_surface_march.cpp
+        tests/cpu/test_training_samples.cpp
         tests/cpu/test_volumetric_march.cpp
     )
     target_link_libraries(cynrm-tests-cpu PRIVATE cynrm::core cynrm::bake doctest::doctest)

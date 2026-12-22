@@ -28,6 +28,9 @@ struct BakeOptions {
     float learningRate = 0.0f;      // 0 = preset default
     bool viewDependent = false;
     bool compactForInference = true;
+    // Same seed, same training samples, on any machine. What the training does with them can still vary:
+    // the CPU one with cynnl::threadCount(), the GPU one from one run to the next (it adds the gradients
+    // of the hash grid with float atomics). Do not use the bytes of a bake as a cache key: use its inputs.
     uint64_t seed = 42ull;
     std::string vkDeviceFilter;     // optional GPU substring for GPU backend
 };

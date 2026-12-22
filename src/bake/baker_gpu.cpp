@@ -3,9 +3,9 @@
 
 #include "cynrm/bake/baker.hpp"
 #include "cynrm/core/config.hpp"
+#include "training_samples.hpp"
 
 #include "cynnl/core/network.hpp"
-#include "cynnl/core/thread_pool.hpp"
 #include "cynnl/vk/buffer.hpp"
 #include "cynnl/vk/network.hpp"
 
@@ -15,96 +15,12 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace cynrm {
 
 #if defined(CYNRM_BAKE_HAS_VK_HEADLESS) && CYNRM_BAKE_HAS_VK_HEADLESS
-
-namespace {
-
-std::vector<uint32_t> collectActiveVoxelsGpu(const DenseVolume3D& vol) {
-    std::vector<uint32_t> active;
-    for (uint32_t z = 0; z < vol.dimZ; ++z) {
-        for (uint32_t y = 0; y < vol.dimY; ++y) {
-            for (uint32_t x = 0; x < vol.dimX; ++x) {
-                const bool ok = (vol.mode == NrmMode::Volumetric)
-                    ? (vol.at(x, y, z, 0u) > 0.002f)
-                    : (std::abs(vol.at(x, y, z, 0u)) < 0.28f);
-                if (ok) {
-                    active.push_back(x | (y << 10u) | (z << 20u));
-                }
-            }
-        }
-    }
-    return active;
-}
-
-void generateSamplePoolParallel(const DenseVolume3D& vol,
-                                const std::vector<uint32_t>& active,
-                                uint32_t sampleCount,
-                                uint32_t inputDim,
-                                uint32_t outputDim,
-                                float activeRatio,
-                                uint64_t seed,
-                                std::vector<float>& inPool,
-                                std::vector<float>& tgtPool)
-{
-    inPool.resize(static_cast<size_t>(sampleCount) * inputDim);
-    tgtPool.resize(static_cast<size_t>(sampleCount) * outputDim);
-
-    const float invX = 1.0f / static_cast<float>(std::max(vol.dimX - 1u, 1u));
-    const float invY = 1.0f / static_cast<float>(std::max(vol.dimY - 1u, 1u));
-    const float invZ = 1.0f / static_cast<float>(std::max(vol.dimZ - 1u, 1u));
-    const float invSdfScale = 1.0f / std::max(vol.surface.sdfScale, 1e-6f);
-
-    cynnl::parallelFor(sampleCount, [&](uint32_t s0, uint32_t s1, uint32_t workerIdx) {
-        cynnl::Rng rng(seed ^ (static_cast<uint64_t>(s0) * 0x9E3779B97F4A7C15ull) ^ (workerIdx + 1u));
-        float sampleVal[8] = {};
-        for (uint32_t i = s0; i < s1; ++i) {
-            Vec3 u{};
-            if (!active.empty() && rng.nextUniform01() < activeRatio) {
-                const uint32_t packed = active[rng.nextU32() % static_cast<uint32_t>(active.size())];
-                const uint32_t vx = packed & 0x3FFu;
-                const uint32_t vy = (packed >> 10u) & 0x3FFu;
-                const uint32_t vz = (packed >> 20u) & 0x3FFu;
-                u.x = std::clamp((static_cast<float>(vx) + (rng.nextUniform01() - 0.5f) * 1.5f) * invX, 0.0f, 1.0f);
-                u.y = std::clamp((static_cast<float>(vy) + (rng.nextUniform01() - 0.5f) * 1.5f) * invY, 0.0f, 1.0f);
-                u.z = std::clamp((static_cast<float>(vz) + (rng.nextUniform01() - 0.5f) * 1.5f) * invZ, 0.0f, 1.0f);
-            } else {
-                u.x = rng.nextUniform01();
-                u.y = rng.nextUniform01();
-                u.z = rng.nextUniform01();
-            }
-
-            float* dstIn = &inPool[static_cast<size_t>(i) * inputDim];
-            dstIn[0] = u.x;
-            dstIn[1] = u.y;
-            dstIn[2] = u.z;
-            if (inputDim >= 6u) {
-                const float z = rng.nextUniform(-1.0f, 1.0f);
-                const float phi = rng.nextUniform(0.0f, 6.2831853f);
-                const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
-                dstIn[3] = r * std::cos(phi);
-                dstIn[4] = r * std::sin(phi);
-                dstIn[5] = z;
-            }
-
-            vol.sampleTrilinear(u, sampleVal);
-            float* dstTgt = &tgtPool[static_cast<size_t>(i) * outputDim];
-            if (vol.mode == NrmMode::Volumetric) {
-                for (uint32_t c = 0; c < outputDim; ++c) {
-                    dstTgt[c] = (c < vol.channels) ? sampleVal[c] : 0.0f;
-                }
-            } else {
-                dstTgt[0] = sampleVal[0] * invSdfScale;
-            }
-        }
-    });
-}
-
-} // namespace
 
 Result<BakeResult> bakeVolumeGpu(const DenseVolume3D& volume, const BakeOptions& options) {
     if (!volume.valid()) {
@@ -185,7 +101,7 @@ Result<BakeResult> bakeVolumeGpu(const DenseVolume3D& volume, const BakeOptions&
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (!stgTgtRes.ok()) return stgTgtRes.status();
 
-    const auto active = collectActiveVoxelsGpu(volume);
+    const detail::TrainingSampler sampler(volume, inDim, outDim);
     std::vector<float> inPool, tgtPool;
     std::vector<uint8_t> packedIn(static_cast<size_t>(inBatchBytes * poolBatches), 0u);
     std::vector<uint8_t> packedTgt(static_cast<size_t>(tgtBatchBytes * poolBatches), 0u);
@@ -195,9 +111,8 @@ Result<BakeResult> bakeVolumeGpu(const DenseVolume3D& volume, const BakeOptions&
     uint32_t epoch = 0u;
 
     while (stepDone < options.trainSteps) {
-        generateSamplePoolParallel(volume, active, batchSize * poolBatches, inDim, outDim,
-                                   options.activeSampleRatio, options.seed + epoch * 7919ull,
-                                   inPool, tgtPool);
+        sampler.drawParallel(batchSize * poolBatches, options.activeSampleRatio, options.seed + epoch * 7919ull,
+                             inPool, tgtPool);
 
         for (uint32_t b = 0; b < poolBatches; ++b) {
             std::memcpy(packedIn.data() + b * inBatchBytes,
@@ -271,26 +186,14 @@ Result<BakeResult> bakeVolumeGpu(const DenseVolume3D& volume, const BakeOptions&
     auto serializedRes = serializeNrmAsset(asset, options.compactForInference);
     if (!serializedRes.ok()) return serializedRes.status();
 
-    // Compute field PSNR on 8192 fresh validation samples
+    // Fresh samples
     std::vector<float> evalIn, evalTgt;
-    generateSamplePoolParallel(volume, active, 8192u, inDim, outDim, 0.75f, options.seed ^ 0xA5A5A5A5ull, evalIn, evalTgt);
-    std::vector<float> evalPred(static_cast<size_t>(8192u) * outDim, 0.0f);
-    cpuNet->infer(evalIn, evalPred, 8192u, true, cynnl::CpuPrecisionMode::Fp16Emulated);
-
-    double sumSq = 0.0;
-    double maxVal = 1.0;
-    for (size_t i = 0; i < evalTgt.size(); ++i) {
-        const double diff = static_cast<double>(evalTgt[i]) - static_cast<double>(evalPred[i]);
-        sumSq += diff * diff;
-        if (std::abs(evalTgt[i]) > maxVal) maxVal = std::abs(evalTgt[i]);
-    }
-    const double mse = sumSq / static_cast<double>(std::max<size_t>(evalTgt.size(), 1u));
-    const double psnr = (mse > 1e-12) ? (10.0 * std::log10((maxVal * maxVal) / mse)) : 99.0;
+    sampler.drawParallel(8192u, 0.75f, options.seed ^ 0xA5A5A5A5ull, evalIn, evalTgt);
 
     BakeResult result;
     result.asset = std::move(asset);
     result.report.finalLoss = lastLoss;
-    result.report.fieldPsnrDb = psnr;
+    result.report.fieldPsnrDb = detail::fieldPsnrDb(*cpuNet, evalIn, evalTgt);
     result.report.denseFp16Bytes = volume.denseFp16ByteSize();
     result.report.cynrmBytes = serializedRes.value().size();
     result.report.compressionRatio = result.report.cynrmBytes > 0
