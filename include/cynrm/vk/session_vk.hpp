@@ -68,6 +68,7 @@ struct VkNrmSessionCreateInfo {
     uint32_t maxHeight = 1080;
     cynnl::ExecutionBackend inferBackend = cynnl::ExecutionBackend::Auto; // Auto, GpuFp16, GpuDp4a, GpuCoopVec
     uint32_t maxFramesInFlight = 3;
+    uint32_t maxRendersPerFrame = 8; // recordVolumetric / recordSurface calls between two beginFrame()
     const IShaderBinarySource* shaderSource = nullptr; // nullptr = embedded SPIR-V
     bool autoUploadFromAsset = true;                   // synchronous upload using queue + cmdPool below
     VkQueue uploadQueue = VK_NULL_HANDLE;
@@ -93,7 +94,9 @@ public:
                                        const NrmAsset& asset,
                                        const VkNrmSessionCreateInfo& info);
 
-    // Non-blocking frame slot management (Cyngine convention).
+    // Non-blocking frame slot management (Cyngine convention). To call once per frame, when the GPU is
+    // done with the previous frame of the same slot. A host that never calls it must not have more than
+    // maxFramesInFlight * maxRendersPerFrame renders in flight.
     void beginFrame(uint32_t frameSlot) noexcept;
     void resetTemporalHistory() noexcept;
 
@@ -102,6 +105,10 @@ public:
     Status recordUploadAsset(VkCommandBuffer cmd, const cynnl::vk::StagingRange& staging);
 
     // Non-blocking command-buffer recording (zero queue waits!).
+    // Several renders may be recorded in one frame, each with its own camera and settings (OutOfRange
+    // beyond maxRendersPerFrame). They share the output buffers: use or copy the result of one before
+    // recording the next. They also share the temporal history: a view that uses a reduced
+    // resolutionScale needs a session of its own.
     // `sceneDepthBuf`: optional full-res [width*height] FP32 linear ray depth buffer for Early-Z.
     // Pass an empty BufferSlice{} for no scene occlusion.
     Status recordVolumetric(VkCommandBuffer cmd,

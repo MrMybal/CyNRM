@@ -8,7 +8,9 @@
 #include "cynrm/core/raymarch_cpu.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 using namespace cynrm;
@@ -194,5 +196,107 @@ TEST_CASE("B3 (GPU): over-relaxed steps do not go through a surface at the end o
                        << relaxed.value().avgStepsPerPixel << " steps per pixel");
         CHECK(plain.value().totalHits > 10000u);
         CHECK(missed * 500u < plain.value().totalHits); // grazing rays
+    }
+}
+
+namespace {
+
+// Surface asset without any surface: the image is the background seen by the camera.
+NrmAsset emptySurfaceAsset() {
+    DenseVolume3D sdf = test::constantVolume(test::cubeBox(1.0f), 1.0f, {}, 1.0f);
+    sdf.mode = NrmMode::Surface;
+    auto occ = OccupancyMajorantGrid3D::buildFromSdfGrid(sdf, sdf.aabb, 16u);
+    REQUIRE(occ.ok());
+    NrmAsset a;
+    a.mode = NrmMode::Surface;
+    a.preset = QualityPreset::Tiny2x16;
+    a.aabb = sdf.aabb;
+    a.occupancyGrid = std::move(occ.value());
+    const std::array<float, 1> out{0.5f};
+    a.network = test::constantNetwork(NrmMode::Surface, out);
+    return a;
+}
+
+cynnl::vk::GpuBuffer readbackBuffer(uint64_t bytes) {
+    auto res = cynnl::vk::GpuBuffer::create(
+        test::sharedHost().ctx(), bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    REQUIRE(res.ok());
+    return std::move(res.value());
+}
+
+std::vector<Vec3> readRgb(cynnl::vk::GpuBuffer& buf, size_t pixels) {
+    std::vector<Vec4> rgba(pixels);
+    REQUIRE(buf.downloadHost(rgba.data(), pixels * sizeof(Vec4)).ok());
+    std::vector<Vec3> rgb;
+    for (const Vec4& p : rgba) {
+        rgb.push_back({p.x, p.y, p.z});
+    }
+    return rgb;
+}
+
+} // namespace
+
+TEST_CASE("B4: two views rendered in the same frame each use their own camera") {
+    auto& host = test::sharedHost();
+    constexpr uint32_t W = 48u, H = 48u;
+    const std::array<CameraParams, 2> cams{
+        CameraParams::lookAt({0.4f, 0.3f, 3.0f}, {}, {0.0f, 1.0f, 0.0f}, 40.0f, 1.0f),
+        CameraParams::lookAt({-2.0f, 2.0f, 1.0f}, {}, {0.0f, 1.0f, 0.0f}, 60.0f, 1.0f)};
+    RaymarchSettings s{};
+    s.enableJitter = false;
+    for (const NrmMode mode : {NrmMode::Volumetric, NrmMode::Surface}) {
+        CAPTURE(static_cast<int>(mode));
+        const bool volumetric = mode == NrmMode::Volumetric;
+        auto sess = test::makeSession(volumetric ? test::constantAsset(test::cubeBox(1.0f), 1.0f, {0.5f, 0.6f, 0.7f}, 1.5f)
+                                                 : emptySurfaceAsset(), W, H);
+        const auto record = [&](VkCommandBuffer cmd, const CameraParams& cam) {
+            return volumetric ? sess.recordVolumetric(cmd, cam, W, H, s) : sess.recordSurface(cmd, cam, W, H, s);
+        };
+        std::array<std::vector<Vec3>, 2> alone;
+        for (size_t v = 0; v < 2u; ++v) {
+            if (volumetric) {
+                auto f = sess.renderVolumetricSync(host.queue(), host.commandPool(), cams[v], W, H, s);
+                REQUIRE(f.ok());
+                alone[v] = f.value().compositedRgb;
+            } else {
+                auto f = sess.renderSurfaceSync(host.queue(), host.commandPool(), cams[v], W, H, s);
+                REQUIRE(f.ok());
+                alone[v] = f.value().shadedRgb;
+            }
+        }
+        REQUIRE(computeImageQuality(alone[0], alone[1], W, H).psnrDb < 40.0);
+
+        sess.beginFrame(0u);
+        REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+            const uint32_t most = VkNrmSessionCreateInfo{}.maxRendersPerFrame;
+            for (uint32_t i = 0; i < most; ++i) {
+                CHECK(record(cmd, cams[i % 2u]).ok());
+            }
+            CHECK(record(cmd, cams[0]).code == StatusCode::OutOfRange);
+        }).ok());
+
+        for (uint32_t frame = 0; frame < 5u; ++frame) {
+            const uint64_t bytes = W * H * sizeof(Vec4);
+            std::array<cynnl::vk::GpuBuffer, 2> images{readbackBuffer(bytes), readbackBuffer(bytes)};
+            sess.beginFrame(frame);
+            Status recorded = Status::success();
+            REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+                for (size_t v = 0; v < 2u && recorded.ok(); ++v) {
+                    recorded = record(cmd, cams[v]);
+                    host.ctx().barrierComputeToTransfer(cmd);
+                    const VkBufferCopy copy{0, 0, bytes};
+                    const auto src = volumetric ? sess.volumetricCompositedSlice() : sess.surfaceShadedMaskSlice();
+                    host.ctx().table().vkCmdCopyBuffer(cmd, src.buffer, images[v].handle(), 1, &copy);
+                    host.ctx().barrierAllComputeTransfer(cmd);
+                }
+                host.ctx().barrierToHost(cmd);
+            }).ok());
+            REQUIRE(recorded.ok());
+            for (size_t v = 0; v < 2u; ++v) {
+                CAPTURE(v);
+                CHECK(computeImageQuality(alone[v], readRgb(images[v], W * H), W, H).psnrDb > 90.0);
+            }
+        }
     }
 }

@@ -169,7 +169,10 @@ struct VkNrmSession::Impl {
     uint32_t maxWidth = 0;
     uint32_t maxHeight = 0;
     uint32_t maxFramesInFlight = 3;
+    uint32_t maxRendersPerFrame = 1;
     uint32_t currentFrameSlot = 0;
+    uint32_t rendersInFrame = 0;   // since beginFrame(), or since the creation of the session
+    bool explicitFrames = false;   // beginFrame() was called
     uint64_t paramsStride = 0;
 
     cynnl::vk::DescriptorArena arena;
@@ -178,7 +181,7 @@ struct VkNrmSession::Impl {
     cynnl::vk::ComputeKernel sunDepthKernel; // only with VkNrmSessionCreateInfo::dynamicLighting
 
     // GPU buffers
-    cynnl::vk::GpuBuffer paramsBuf;         // HOST_VISIBLE, maxFramesInFlight * paramsStride
+    cynnl::vk::GpuBuffer paramsBuf;         // HOST_VISIBLE, one per render: maxFramesInFlight * maxRendersPerFrame
     cynnl::vk::GpuBuffer occGridBuf;        // DEVICE_LOCAL, skip distances of the grid, padded to 4 bytes
     cynnl::vk::GpuBuffer dummyDepthBuf;     // DEVICE_LOCAL, 4 bytes
     cynnl::vk::GpuBuffer lightDensityBuf;   // DEVICE_LOCAL, buildLightDensity()
@@ -200,6 +203,22 @@ struct VkNrmSession::Impl {
 
     uint64_t occGridAlignedBytes = 0;
     uint64_t netUploadStagingBytes = 0;
+
+    // Writes the parameters of one render where no render in flight reads them. Returns their offset.
+    Result<uint64_t> writeParams(const GpuRaymarchParams& params) {
+        if (explicitFrames && rendersInFrame >= maxRendersPerFrame) {
+            return Status::error(StatusCode::OutOfRange,
+                "VkNrmSession: more than maxRendersPerFrame renders since beginFrame()");
+        }
+        const uint32_t slot = (currentFrameSlot * maxRendersPerFrame + rendersInFrame) %
+                              (maxFramesInFlight * maxRendersPerFrame);
+        const uint64_t offset = slot * paramsStride;
+        if (auto st = paramsBuf.uploadHost(&params, sizeof(GpuRaymarchParams), offset); !st.ok()) {
+            return st;
+        }
+        ++rendersInFrame;
+        return offset;
+    }
 
     // Staging bytes of everything but the network: skip distances, then the light density.
     [[nodiscard]] uint64_t gridStagingBytes() const noexcept {
@@ -286,6 +305,7 @@ Result<VkNrmSession> VkNrmSession::create(const cynnl::vk::VkContext& ctx,
     impl->maxWidth = info.maxWidth;
     impl->maxHeight = info.maxHeight;
     impl->maxFramesInFlight = std::max(info.maxFramesInFlight, 1u);
+    impl->maxRendersPerFrame = std::max(info.maxRendersPerFrame, 1u);
     impl->activeBackend = chosenBackend;
 
     // 1. Create CyNNL 0.4.0 VkNetwork with BDA buffers enabled!
@@ -420,7 +440,7 @@ Result<VkNrmSession> VkNrmSession::create(const cynnl::vk::VkContext& ctx,
     impl->paramsStride = cynnl::alignUp64(sizeof(GpuRaymarchParams), minAlign);
 
     auto paramsBufRes = cynnl::vk::GpuBuffer::create(
-        ctx, impl->paramsStride * impl->maxFramesInFlight,
+        ctx, impl->paramsStride * impl->maxFramesInFlight * impl->maxRendersPerFrame,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (!paramsBufRes.ok()) return paramsBufRes.status();
@@ -506,6 +526,8 @@ Result<VkNrmSession> VkNrmSession::create(const cynnl::vk::VkContext& ctx,
 void VkNrmSession::beginFrame(uint32_t frameSlot) noexcept {
     if (!impl_) return;
     impl_->currentFrameSlot = frameSlot % impl_->maxFramesInFlight;
+    impl_->rendersInFrame = 0u;
+    impl_->explicitFrames = true;
     impl_->arena.beginFrame(impl_->currentFrameSlot);
     impl_->network.beginFrame(impl_->currentFrameSlot);
 }
@@ -567,10 +589,11 @@ Status VkNrmSession::recordVolumetric(VkCommandBuffer cmd,
     fillGpuParams(params, impl_->inlineDesc, impl_->inlineAddrs, impl_->asset, camera,
                   workW, workH, width, height, settings, hasDepth, impl_->hasHistory);
 
-    const uint64_t pOff = impl_->currentFrameSlot * impl_->paramsStride;
-    if (auto st = impl_->paramsBuf.uploadHost(&params, sizeof(GpuRaymarchParams), pOff); !st.ok()) {
-        return st;
+    const auto offset = impl_->writeParams(params);
+    if (!offset.ok()) {
+        return offset.status();
     }
+    const uint64_t pOff = offset.value();
 
     impl_->ctx.barrierHostToCompute(cmd);
 
@@ -656,10 +679,11 @@ Status VkNrmSession::recordSurface(VkCommandBuffer cmd,
     fillGpuParams(params, impl_->inlineDesc, impl_->inlineAddrs, impl_->asset, camera,
                   width, height, width, height, settings, hasDepth, false);
 
-    const uint64_t pOff = impl_->currentFrameSlot * impl_->paramsStride;
-    if (auto st = impl_->paramsBuf.uploadHost(&params, sizeof(GpuRaymarchParams), pOff); !st.ok()) {
-        return st;
+    const auto offset = impl_->writeParams(params);
+    if (!offset.ok()) {
+        return offset.status();
     }
+    const uint64_t pOff = offset.value();
 
     impl_->ctx.barrierHostToCompute(cmd);
 
@@ -723,6 +747,7 @@ Result<VolumetricFrameOutput> VkNrmSession::renderVolumetricSync(VkQueue queue, 
                                                                  std::span<const float> sceneDepth)
 {
     if (!impl_) return Status::error(StatusCode::InvalidArgument, "Invalid VkNrmSession");
+    const uint32_t rendersBefore = impl_->rendersInFrame;
     const uint64_t fullPixels = static_cast<uint64_t>(width) * height;
     const uint32_t scale = std::max<uint32_t>(static_cast<uint32_t>(settings.resolutionScale), 1u);
     const uint32_t workW = (width + scale - 1u) / scale;
@@ -771,6 +796,7 @@ Result<VolumetricFrameOutput> VkNrmSession::renderVolumetricSync(VkQueue queue, 
     });
     if (!subSt.ok()) return subSt;
     if (!recStatus.ok()) return recStatus;
+    impl_->rendersInFrame = rendersBefore; // done on the GPU: its parameters are free again
 
     VolumetricFrameOutput out;
     out.width = width;
@@ -809,6 +835,7 @@ Result<SurfaceFrameOutput> VkNrmSession::renderSurfaceSync(VkQueue queue, VkComm
                                                            std::span<const float> sceneDepth)
 {
     if (!impl_) return Status::error(StatusCode::InvalidArgument, "Invalid VkNrmSession");
+    const uint32_t rendersBefore = impl_->rendersInFrame;
     const uint64_t pixels = static_cast<uint64_t>(width) * height;
 
     cynnl::vk::GpuBuffer depthBuf;
@@ -853,6 +880,7 @@ Result<SurfaceFrameOutput> VkNrmSession::renderSurfaceSync(VkQueue queue, VkComm
     });
     if (!subSt.ok()) return subSt;
     if (!recStatus.ok()) return recStatus;
+    impl_->rendersInFrame = rendersBefore; // done on the GPU: its parameters are free again
 
     std::vector<Vec4> ndTmp(static_cast<size_t>(pixels));
     std::vector<Vec4> smTmp(static_cast<size_t>(pixels));
