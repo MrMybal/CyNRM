@@ -366,3 +366,32 @@ TEST_CASE("B5: a render waits for the compute work recorded before it") {
         }
     }
 }
+
+TEST_CASE("B6: a change of resolution drops the temporal history") {
+    auto& host = test::sharedHost();
+    const NrmAsset asset = test::constantAsset(test::cubeBox(1.0f), 1.0f, {0.9f, 0.5f, 0.2f}, 1.5f);
+    auto sess = test::makeSession(asset, 96u, 96u);
+    auto fresh = test::makeSession(asset, 96u, 96u);
+    RaymarchSettings s{};
+    s.resolutionScale = ResolutionScale::Half;
+    const auto render = [&](VkNrmSession& session, uint32_t w, uint32_t h) {
+        CameraParams cam = CameraParams::lookAt({0.4f, 0.3f, 3.0f}, {}, {0.0f, 1.0f, 0.0f}, 40.0f,
+                                                static_cast<float>(w) / static_cast<float>(h));
+        cam.prevViewProj = cam.viewProj;
+        auto f = session.renderVolumetricSync(host.queue(), host.commandPool(), cam, w, h, s);
+        REQUIRE(f.ok());
+        return f.value().compositedRgb;
+    };
+    for (s.frameIndex = 0u; s.frameIndex < 6u; ++s.frameIndex) {
+        (void)render(sess, 96u, 64u);
+    }
+    // Same pixel count, then a smaller image.
+    for (const auto& [w, h] : {std::pair{64u, 96u}, std::pair{64u, 64u}}) {
+        CAPTURE(h);
+        fresh.resetTemporalHistory();
+        CHECK(computeImageQuality(render(fresh, w, h), render(sess, w, h), w, h).psnrDb > 90.0);
+        ++s.frameIndex;
+        CHECK(computeImageQuality(render(fresh, w, h), render(sess, w, h), w, h).psnrDb > 90.0);
+        ++s.frameIndex;
+    }
+}

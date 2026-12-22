@@ -98,6 +98,7 @@ public:
     // done with the previous frame of the same slot. A host that never calls it must not have more than
     // maxFramesInFlight * maxRendersPerFrame renders in flight.
     void beginFrame(uint32_t frameSlot) noexcept;
+    // For a camera cut. A change of resolution resets the history by itself.
     void resetTemporalHistory() noexcept;
 
     // Non-blocking GPU asset upload (when autoUploadFromAsset == false).

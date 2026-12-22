@@ -195,6 +195,8 @@ struct VkNrmSession::Impl {
     cynnl::vk::GpuBuffer fullCompositedBuf;
     uint32_t historyIdx = 0;
     bool hasHistory = false;
+    uint32_t historyWidth = 0;
+    uint32_t historyHeight = 0;
     bool lastUsedTemporalUpsample = false;
     uint32_t lastWorkW = 0;
     uint32_t lastWorkH = 0;
@@ -584,10 +586,12 @@ Status VkNrmSession::recordVolumetric(VkCommandBuffer cmd,
     const uint32_t workH = (height + scale - 1u) / scale;
     const bool hasDepth = sceneDepthBuf.valid();
     const bool runTemporal = (scale > 1u);
+    // The history is an image of the full resolution: it cannot be read at another one.
+    const bool hasHistory = impl_->hasHistory && impl_->historyWidth == width && impl_->historyHeight == height;
 
     GpuRaymarchParams params{};
     fillGpuParams(params, impl_->inlineDesc, impl_->inlineAddrs, impl_->asset, camera,
-                  workW, workH, width, height, settings, hasDepth, impl_->hasHistory);
+                  workW, workH, width, height, settings, hasDepth, hasHistory);
 
     const auto offset = impl_->writeParams(params);
     if (!offset.ok()) {
@@ -655,6 +659,8 @@ Status VkNrmSession::recordVolumetric(VkCommandBuffer cmd,
 
         impl_->historyIdx = nextIdx;
         impl_->hasHistory = true;
+        impl_->historyWidth = width;
+        impl_->historyHeight = height;
         impl_->lastUsedTemporalUpsample = true;
     } else {
         impl_->lastUsedTemporalUpsample = false;
