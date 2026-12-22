@@ -69,13 +69,17 @@ At runtime, load `<build>/src/vk/spirv/*.spv` via `cynrm::vk::SpirvLibrary::load
 
 | Test Suite | Target / Device | Result | Key Metrics |
 |---|---|---|---|
-| `cynrm-tests-cpu` | CPU-only (`CYNRM_ENABLE_VULKAN=OFF`) | **6/6 tests, 22,571/22,571 assertions PASS** | Zero DDA false negatives, CRC32 integrity, transmittance $T \in [0, 1]$, Early-Z, Over-Relaxation rollback, CPU bake parity |
-| `cynrm-tests-vulkan` | **NVIDIA GeForce RTX 3090** | **3/3 tests, 5,636/5,636 assertions PASS** | CPU-vs-GPU parity: FP16 **92.24 dB**, DP4a **68.26 dB**, CoopVec **87.65 dB**; Cloud vs GT **47.91 dB** (SSIM 0.9958); SmokeFire vs GT **48.99 dB** (SSIM 0.9988); Surface CoopVec **35.30 dB** (SSIM 0.9895) + external `SpirvLibrary` |
-| `cynrm-tests-vulkan` | **AMD Radeon(TM) Graphics** | **3/3 tests, 5,630/5,630 assertions PASS** | CPU-vs-GPU parity: FP16 **92.41 dB**, DP4a **67.07 dB**; Cloud vs GT **48.20 dB** (SSIM 0.9959); SmokeFire vs GT **48.66 dB** (SSIM 0.9989); Surface FP16 **48.34 dB** (SSIM 0.9992) |
+| `cynrm-tests-cpu` | CPU-only (`CYNRM_ENABLE_VULKAN=OFF`) | **24/24 tests, 31,382/31,382 assertions PASS** | Zero DDA false negatives, CRC32 integrity, refusal of invalid parameters, transmittance $T \in [0, 1]$, sampling of the whole ray, Early-Z, no surface missed by Over-Relaxation, dynamic light, CPU bake parity |
+| `cynrm-tests-vulkan` | **NVIDIA GeForce RTX 3090** | **11/11 tests, 5,929/5,929 assertions PASS** | CPU-vs-GPU parity: FP16 **92.28 dB**, DP4a **64.06 dB**, CoopVec **87.80 dB**; Cloud vs GT **46.37 dB** (SSIM 0.9947); SmokeFire vs GT **46.27 dB** (SSIM 0.9987); Surface CoopVec **30.77 dB** (SSIM 0.9884) + external `SpirvLibrary` |
+| `cynrm-tests-vulkan` | **AMD Radeon(TM) Graphics** | **11/11 tests, 5,923/5,923 assertions PASS** | CPU-vs-GPU parity: FP16 **92.28 dB**, DP4a **67.29 dB**; Cloud vs GT **46.42 dB** (SSIM 0.9947); SmokeFire vs GT **47.34 dB** (SSIM 0.9988); Surface FP16 **44.35 dB** (SSIM 0.9994) |
+
+The GPU bakes of these tests are not reproducible bit for bit: the figures move by 1 to 2 dB from one run to the next (up to 5 dB for the surface).
 
 ---
 
 ## Benchmarks
+
+Measured on the first version of CyNRM (commit `091b47a`), before the long skips through empty space and the change of the volumetric step.
 
 ### 1. Volumetric Compression (Cumulus Cloud vs Dense FP16 4-Channel Grid)
 

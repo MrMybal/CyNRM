@@ -46,6 +46,7 @@ CyNRM/
 │   ├── bake/
 │   │   ├── baker_cpu.cpp
 │   │   ├── baker_gpu.cpp                    # Compiled when CYNRM_ENABLE_VULKAN=ON
+│   │   ├── training_samples.hpp/.cpp        # Training samples and field PSNR of both bakers (private)
 │   │   └── main_cli.cpp                     # CLI: cynrm-bake
 │   └── vk/
 │       ├── CMakeLists.txt
@@ -53,14 +54,25 @@ CyNRM/
 │       ├── shader_source.cpp
 │       └── session_vk.cpp
 ├── tests/
+│   ├── common/
+│   │   └── test_assets.hpp                  # Volumes and networks with known values
 │   ├── cpu/
 │   │   ├── main.cpp
+│   │   ├── test_asset_validation.cpp
+│   │   ├── test_cpu_session.cpp
+│   │   ├── test_dynamic_light.cpp
 │   │   ├── test_format_and_grid.cpp
-│   │   └── test_raymarch_and_bake_cpu.cpp
+│   │   ├── test_occupancy_dda.cpp
+│   │   ├── test_raymarch_and_bake_cpu.cpp
+│   │   ├── test_surface_march.cpp
+│   │   ├── test_training_samples.cpp
+│   │   └── test_volumetric_march.cpp
 │   └── vulkan/
 │       ├── CMakeLists.txt
 │       ├── main.cpp
-│       └── test_vulkan_nrm.cpp
+│       ├── test_host.hpp
+│       ├── test_vulkan_nrm.cpp
+│       └── test_vulkan_session.cpp
 └── bench/
     ├── CMakeLists.txt
     └── main_bench.cpp                       # Compression, 1080p/1440p Full/Half/Quarter, Skip ON/OFF, PPM dumps
@@ -86,6 +98,7 @@ Little-endian, zero Vulkan dependency, strict bounds and IEEE 802.3 CRC32 verifi
   1. `META`: POD `CynrmMetaPayload` (AABB min/max, `VolumetricParams`, `SurfaceParams`, `QualityPreset`, dense reference dimensions/channels/bytes, output scaling factors).
   2. `OCCG`: `OccupancyMajorantGrid3D` header (`dimX, dimY, dimZ`, `mode`, `maxValueScale`, `emptyCellCount`) + `dimX * dimY * dimZ` conservative `uint8_t` majorants (32 KiB for 32^3, 256 KiB for 64^3).
   3. `CYNN`: Embedded `.cynnl` payload produced by `cynnl::serializeNetwork()` (FP16 + FP32 + Encoding + EMA weights).
+- **Validation**: besides the CRC32, a file is refused when its box is not finite, empty or inverted, when a parameter of its mode is out of range, or when its network does not have the inputs and outputs of the mode. `NrmAsset::invalidReason()` gives the reason.
 
 ## 3. `OccupancyMajorantGrid3D` Conservative Empty-Space Accelerator
 
@@ -120,3 +133,10 @@ Little-endian, zero Vulkan dependency, strict bounds and IEEE 802.3 CRC32 verifi
   - **CoopVec variant** (`-capability spvCooperativeVectorNV`): `import cynnl; import cynnl_inline_eval_coopvec;` -> `cynnlEvalInline(desc, 0u, netAddrs, inVec, outVec)` (automatically takes Tensor Core CoopVec when `CYNNL_INLINE_FLAG_COOPVEC_READY` is set, else FP16).
   - **DP4a variant** (`-capability sm_6_4`): `cynnlEvalInlineDp4a(...)` directly over `CynnlArrayAt` / `CynnlBytesAt` from `CynnlInlineAddresses`.
 - Every sample along the ray is evaluated **entirely in registers inside the raymarch loop**, with zero intermediate VRAM round-trips!
+
+## 6. Renders and Frames (`VkNrmSession`)
+
+- `beginFrame(slot)` starts a frame, once the GPU is done with the previous frame of the same slot. Up to `maxRendersPerFrame` renders may then be recorded (8 by default), each with its own camera and settings.
+- The renders of a session share its output buffers (use or copy one result before recording the next) and its temporal history (a view at a reduced `resolutionScale` needs its own session).
+- Each `record*` call starts with a barrier on the work recorded before it on the queue. The barrier after the render, before the outputs are read, is the host's.
+- The temporal history is dropped when the size of the image changes. Call `resetTemporalHistory()` for a camera cut.
