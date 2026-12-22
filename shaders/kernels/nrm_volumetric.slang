@@ -147,7 +147,8 @@ void mainVolumetric(uint3 tid : SV_DispatchThreadID) {
 
     if (cynrmIntersectRayAabb(ray, boxMin, boxMax, p.camOriginNear.w, maxRayT, t0, t1)) {
         float diag = length(boxMax - boxMin);
-        float stepSize = clamp(diag / float(max(p.maxSteps, 1u)), p.minStepSize, p.maxStepSize);
+        float stepSize = cynrmVolumetricStepSize(diag, t1 - t0, p.maxSteps, p.minStepSize, p.maxStepSize);
+        int maxSamples = int(clamp(p.maxSteps, 1u, 1u << 30));
         float jitter = ((p.flags & CYNRM_FLAG_JITTER) != 0u)
             ? cynrmInterleavedGradientNoise(tid.xy, p.frameIndex)
             : 0.5;
@@ -231,7 +232,7 @@ void mainVolumetric(uint3 tid : SV_DispatchThreadID) {
             if (cellActive) {
                 int kMin = int(ceil((segStart - tBase) / stepSize));
                 bool terminated = false;
-                for (int k = max(lastK + 1, kMin);; ++k) {
+                for (int k = max(lastK + 1, kMin); k < maxSamples; ++k) {
                     float t = tBase + float(k) * stepSize;
                     if (t >= segEnd) {
                         break;

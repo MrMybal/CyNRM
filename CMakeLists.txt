@@ -128,6 +128,7 @@ if(CYNRM_BUILD_TESTS)
         tests/cpu/main.cpp
         tests/cpu/test_format_and_grid.cpp
         tests/cpu/test_raymarch_and_bake_cpu.cpp
+        tests/cpu/test_volumetric_march.cpp
     )
     target_link_libraries(cynrm-tests-cpu PRIVATE cynrm::core cynrm::bake doctest::doctest)
     cynrm_configure_target(cynrm-tests-cpu)

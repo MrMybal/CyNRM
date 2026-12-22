@@ -1,7 +1,8 @@
 // Copyright (c) 2026 CyNRM Contributors
 // SPDX-License-Identifier: MIT
 
-#include "cynnl/vk/headless_host.hpp"
+#include "test_host.hpp"
+
 #include "cynrm/bake/baker.hpp"
 #include "cynrm/core/procedural.hpp"
 #include "cynrm/core/raymarch_cpu.hpp"
@@ -17,19 +18,7 @@
 using namespace cynrm;
 using namespace cynrm::vk;
 
-namespace {
-
-cynnl::vk::HeadlessHost& sharedHost() {
-    static auto hostRes = []() {
-        cynnl::vk::HeadlessHostOptions opts{};
-        opts.printDeviceSummary = true;
-        return cynnl::vk::HeadlessHost::create(opts);
-    }();
-    REQUIRE(hostRes.ok());
-    return *hostRes.value();
-}
-
-} // namespace
+using cynrm::test::sharedHost;
 
 TEST_CASE("Vulkan Mode 1 NeuralVolumetrics: GPU bake, CPU/GPU parity (FP16/DP4a/CoopVec), Skip ON vs OFF, Early-Z, Temporal") {
     std::setvbuf(stdout, nullptr, _IONBF, 0);

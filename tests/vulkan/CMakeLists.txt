@@ -1,6 +1,7 @@
 add_executable(cynrm-tests-vulkan
     main.cpp
     test_vulkan_nrm.cpp
+    test_vulkan_session.cpp
 )
 target_link_libraries(cynrm-tests-vulkan PRIVATE
     cynrm::vk

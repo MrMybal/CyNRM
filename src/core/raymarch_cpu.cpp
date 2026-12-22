@@ -40,8 +40,7 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
     out.stepCounts.resize(pixelCount, 0u);
 
     const float diag = length(aabb.extent());
-    const float stepSize = std::clamp(diag / static_cast<float>(std::max(settings.maxSteps, 1u)),
-                                      settings.minStepSize, settings.maxStepSize);
+    const int maxSamples = static_cast<int>(std::clamp(settings.maxSteps, 1u, 1u << 30));
     const Vec3 sunDir = normalize(vp.sunDir);
     const bool useSkip = settings.enableEmptySpaceSkipping && occGrid != nullptr && occGrid->valid();
 
@@ -66,6 +65,7 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
                 uint32_t steps = 0u;
 
                 if (intersectRayAabb(ray, aabb, camera.nearPlane, maxRayT, t0, t1)) {
+                    const float stepSize = volumetricStepSize(diag, t1 - t0, settings);
                     const float jitter = settings.enableJitter
                         ? interleavedGradientNoise(x, y, settings.frameIndex)
                         : 0.5f;
@@ -80,7 +80,7 @@ VolumetricFrameOutput raymarchVolumetricGeneric(
                     int lastK = -1;
                     auto integrateSegment = [&](float segStart, float segEnd) -> bool {
                         const int kMin = static_cast<int>(std::ceil((segStart - tBase) / stepSize));
-                        for (int k = std::max(lastK + 1, kMin);; ++k) {
+                        for (int k = std::max(lastK + 1, kMin); k < maxSamples; ++k) {
                             const float t = tBase + static_cast<float>(k) * stepSize;
                             if (t >= segEnd) {
                                 break;

@@ -259,9 +259,12 @@ enum class ResolutionScale : uint32_t {
 };
 
 struct RaymarchSettings {
-    uint32_t maxSteps = 24;             // Mode 1 active-volume step budget (8-24 for real-time)
-    float minStepSize = 0.015f;         // Minimum step size in world units
-    float maxStepSize = 0.14f;          // Maximum step size in world units
+    uint32_t maxSteps = 24;             // Mode 1: most network evaluations of one ray (8-24 for real-time)
+    // Mode 1 step length: box diagonal / maxSteps, so the cost and the image do not depend on the
+    // size of the object or on the unit. Optional bounds in world units (0 = none); they never make
+    // a ray exceed maxSteps (see volumetricStepSize).
+    float minStepSize = 0.0f;
+    float maxStepSize = 0.0f;
     float transmittanceThreshold = 0.005f; // Early transmittance termination
     bool enableEmptySpaceSkipping = true;
     bool enableJitter = true;           // Blue-Noise / IGN temporal jitter
@@ -274,6 +277,21 @@ struct RaymarchSettings {
     Vec3 backgroundColor{0.18f, 0.28f, 0.46f}; // Sky gradient base for standalone preview
     Vec3 backgroundHorizon{0.58f, 0.70f, 0.85f};
 };
+
+// Mode 1 step length of a ray that crosses the box over `segmentLength` (> 0). maxSteps steps always
+// cover the segment. Mirrored by cynrmVolumetricStepSize() in shaders/public/cynrm.slang.
+[[nodiscard]] inline float volumetricStepSize(float boxDiagonal, float segmentLength,
+                                              const RaymarchSettings& s) noexcept {
+    const float budget = static_cast<float>(std::max(s.maxSteps, 1u));
+    float step = boxDiagonal / budget;
+    if (s.minStepSize > 0.0f) {
+        step = std::max(step, s.minStepSize);
+    }
+    if (s.maxStepSize > 0.0f) {
+        step = std::min(step, s.maxStepSize);
+    }
+    return std::max(step, segmentLength / budget);
+}
 
 // Interleaved Gradient Noise (Jimenez 2014) + golden-ratio temporal sequence [0, 1)
 [[nodiscard]] inline float interleavedGradientNoise(uint32_t px, uint32_t py, uint32_t frameIndex) noexcept {

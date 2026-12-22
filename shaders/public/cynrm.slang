@@ -45,12 +45,12 @@ public struct CynrmRaymarchParams {
     public float4 volSunColorBlend;          // [400] xyz = sunColor, w = phaseBlend
     public float4 volAmbientSdfScale;        // [416] xyz = ambientColor, w = sdfScale
     public float4 surfParams;                // [432] x=overRelaxOmega, y=hitEpsilon, z=normalEps, w=transmittanceThreshold
-    public uint maxSteps;                    // [448] Mode 1 active step budget
+    public uint maxSteps;                    // [448] Mode 1: most network evaluations of one ray
     public uint surfaceMaxSteps;             // [452] Mode 2 max sphere trace steps
     public uint bisectionSteps;              // [456] Mode 2 refinement iterations
     public uint frameIndex;                  // [460]
-    public float minStepSize;                // [464]
-    public float maxStepSize;                // [468]
+    public float minStepSize;                // [464] world units, 0 = no bound
+    public float maxStepSize;                // [468] world units, 0 = no bound
     public float temporalAlpha;              // [472]
     public float bilateralDepthSigma;        // [476]
     public float4 bgHorizonScale;            // [480] xyz = backgroundHorizon, w = resolutionScale (1, 2, 4)
@@ -134,6 +134,21 @@ public float cynrmDualLobePhase(float cosTheta, float g1, float g2, float blend)
 public float3 cynrmEvalSkyBackground(float3 rayDir, CynrmRaymarchParams p) {
     float t = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
     return lerp(p.bgHorizonScale.xyz, p.bgZenithPad.xyz, pow(t, 0.65));
+}
+
+// Mode 1 step length of a ray that crosses the box over `segmentLength`: maxSteps steps always cover
+// the segment. Mirrors cynrm::volumetricStepSize() (minStep / maxStep: world units, 0 = no bound).
+public float cynrmVolumetricStepSize(float boxDiagonal, float segmentLength, uint maxSteps,
+                                     float minStep, float maxStep) {
+    float budget = float(max(maxSteps, 1u));
+    float step = boxDiagonal / budget;
+    if (minStep > 0.0) {
+        step = max(step, minStep);
+    }
+    if (maxStep > 0.0) {
+        step = min(step, maxStep);
+    }
+    return max(step, segmentLength / budget);
 }
 
 // Loads 1-byte quantized value from packed OccupancyMajorantGrid3D ByteAddressBuffer.
