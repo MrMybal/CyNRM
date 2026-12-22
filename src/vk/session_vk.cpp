@@ -595,6 +595,9 @@ Status VkNrmSession::recordVolumetric(VkCommandBuffer cmd,
     }
     const uint64_t pOff = offset.value();
 
+    // The work buffers, the history and the sun depth belong to the session: wait for the renders and the
+    // copies recorded before this one, in this command buffer or in the previous frames of the queue.
+    impl_->ctx.barrierAllComputeTransfer(cmd);
     impl_->ctx.barrierHostToCompute(cmd);
 
     if (settings.dynamicLight) {
@@ -603,7 +606,6 @@ Status VkNrmSession::recordVolumetric(VkCommandBuffer cmd,
             impl_->lightDensityBuf.slice(0, kLightGridBytes),
             impl_->sunDepthBuf.slice(0, kLightGridBytes)
         };
-        impl_->ctx.barrierComputeToCompute(cmd); // a previous render may still read the sun depth
         if (auto st = impl_->sunDepthKernel.bind(cmd, sBufs, nullptr, 0, &impl_->arena); !st.ok()) {
             return st;
         }
@@ -685,6 +687,9 @@ Status VkNrmSession::recordSurface(VkCommandBuffer cmd,
     }
     const uint64_t pOff = offset.value();
 
+    // The work buffers, the history and the sun depth belong to the session: wait for the renders and the
+    // copies recorded before this one, in this command buffer or in the previous frames of the queue.
+    impl_->ctx.barrierAllComputeTransfer(cmd);
     impl_->ctx.barrierHostToCompute(cmd);
 
     const cynnl::vk::BufferSlice depthSlice = hasDepth ? sceneDepthBuf : impl_->dummyDepthBuf.slice(0, 16);

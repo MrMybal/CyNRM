@@ -109,6 +109,8 @@ public:
     // beyond maxRendersPerFrame). They share the output buffers: use or copy the result of one before
     // recording the next. They also share the temporal history: a view that uses a reduced
     // resolutionScale needs a session of its own.
+    // Each call starts with a barrier on the work recorded before it on the same queue (compute, transfer
+    // and graphics writes, `sceneDepthBuf` included). The host only places the barrier after it.
     // `sceneDepthBuf`: optional full-res [width*height] FP32 linear ray depth buffer for Early-Z.
     // Pass an empty BufferSlice{} for no scene occlusion.
     Status recordVolumetric(VkCommandBuffer cmd,

@@ -300,3 +300,69 @@ TEST_CASE("B4: two views rendered in the same frame each use their own camera") 
         }
     }
 }
+
+namespace {
+
+// Order of the barriers and dispatches of one command buffer.
+struct CommandTrace {
+    static inline std::vector<char> events; // 'b' = compute writes made visible to compute, 'd' = dispatch
+    static inline PFN_vkCmdPipelineBarrier2 barrier = nullptr;
+    static inline PFN_vkCmdDispatch dispatch = nullptr;
+
+    static VKAPI_ATTR void VKAPI_CALL onBarrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
+        constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+            const VkMemoryBarrier2& b = info->pMemoryBarriers[i];
+            if ((b.srcStageMask & kCompute) != 0u && (b.dstStageMask & kCompute) != 0u &&
+                (b.srcAccessMask & (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0u &&
+                (b.dstAccessMask & (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT)) != 0u) {
+                events.push_back('b');
+            }
+        }
+        barrier(cmd, info);
+    }
+    static VKAPI_ATTR void VKAPI_CALL onDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
+        events.push_back('d');
+        dispatch(cmd, x, y, z);
+    }
+
+    CommandTrace() {
+        auto& table = const_cast<VolkDeviceTable&>(test::sharedHost().ctx().table());
+        events.clear();
+        barrier = table.vkCmdPipelineBarrier2;
+        dispatch = table.vkCmdDispatch;
+        table.vkCmdPipelineBarrier2 = onBarrier;
+        table.vkCmdDispatch = onDispatch;
+    }
+    ~CommandTrace() {
+        auto& table = const_cast<VolkDeviceTable&>(test::sharedHost().ctx().table());
+        table.vkCmdPipelineBarrier2 = barrier;
+        table.vkCmdDispatch = dispatch;
+    }
+};
+
+} // namespace
+
+TEST_CASE("B5: a render waits for the compute work recorded before it") {
+    auto& host = test::sharedHost();
+    constexpr uint32_t W = 32u, H = 32u;
+    const CameraParams cam = CameraParams::lookAt({0.4f, 0.3f, 3.0f}, {}, {0.0f, 1.0f, 0.0f}, 40.0f, 1.0f);
+    for (const NrmMode mode : {NrmMode::Volumetric, NrmMode::Surface}) {
+        CAPTURE(static_cast<int>(mode));
+        const bool volumetric = mode == NrmMode::Volumetric;
+        auto sess = test::makeSession(volumetric ? test::constantAsset(test::cubeBox(1.0f), 1.0f, {0.5f, 0.6f, 0.7f}, 1.5f)
+                                                 : emptySurfaceAsset(), W, H);
+        RaymarchSettings s{};
+        s.resolutionScale = ResolutionScale::Half;
+        CommandTrace trace;
+        REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+            CHECK((volumetric ? sess.recordVolumetric(cmd, cam, W, H, s) : sess.recordSurface(cmd, cam, W, H, s)).ok());
+        }).ok());
+        // The work buffers and the history belong to the session: the previous frame may still write them.
+        REQUIRE(CommandTrace::events.size() >= 2u);
+        CHECK(CommandTrace::events.front() == 'b');
+        for (size_t i = 1; i < CommandTrace::events.size(); ++i) {
+            CHECK_FALSE((CommandTrace::events[i] == 'd' && CommandTrace::events[i - 1u] == 'd'));
+        }
+    }
+}
