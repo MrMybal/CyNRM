@@ -23,6 +23,11 @@ namespace cynrm {
 //    macro-cell (floor-quantized to [0, 255] with stored maxValueScale). Value 0 means the cell
 //    may intersect or border the surface (enter neural sphere tracing); value > 0 means the cell
 //    is strictly outside the surface by at least dequant(q) > 0 and can be skipped safely.
+//
+// Both modes also carry a skip distance per cell, derived from the cells when the grid is built or
+// loaded (it is not stored in .cynrm files): the distance to the nearest non-skippable cell, counted
+// in cells along the farthest axis. The traversal uses it to cross empty space in long steps, and it
+// is what the Vulkan session uploads.
 // ---------------------------------------------------------------------------
 struct OccupancyGridHeader {
     uint32_t dimX = 32;
@@ -88,13 +93,21 @@ public:
         return (mode() == NrmMode::Volumetric) ? (raw == 0u) : (raw > 0u);
     }
 
+    // 0 = not skippable; n > 0 = every cell less than n cells away on all three axes is skippable
+    // (255 = at least that far, or nothing to find in the grid).
+    [[nodiscard]] uint8_t skipDistance(uint32_t x, uint32_t y, uint32_t z) const noexcept {
+        return skipDistances_[(static_cast<size_t>(z) * header_.dimY + y) * header_.dimX + x];
+    }
+    // Same layout and size as data().
+    [[nodiscard]] std::span<const uint8_t> skipDistances() const noexcept { return skipDistances_; }
+
     // 3D Amanatides-Woo DDA traversal along ray segment [tStart, tEnd] inside `aabb`.
     // Invokes `onOccupiedCell(cx, cy, cz, tCellEnter, tCellExit, cellValue)` ONLY for non-skippable cells.
     // Return false from callback to terminate traversal early (e.g. transmittance < eps or surface hit).
-    // Returns {cellsVisited, cellsSkipped}.
     struct DdaStats {
-        uint32_t cellsVisited = 0;
-        uint32_t cellsSkipped = 0;
+        uint32_t cellsVisited = 0; // cells the ray went through
+        uint32_t cellsSkipped = 0; // those among them that are skippable
+        uint32_t gridReads = 0;    // cells looked up: a skip distance n crosses up to n cells per axis at once
     };
 
     using CellVisitorFn = std::function<bool(uint32_t cx, uint32_t cy, uint32_t cz,
@@ -105,8 +118,11 @@ public:
                          const CellVisitorFn& onActiveCell) const;
 
 private:
+    void buildSkipDistances();
+
     OccupancyGridHeader header_{};
     std::vector<uint8_t> cells_;
+    std::vector<uint8_t> skipDistances_;
 };
 
 } // namespace cynrm

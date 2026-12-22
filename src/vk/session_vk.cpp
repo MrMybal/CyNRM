@@ -171,7 +171,7 @@ struct VkNrmSession::Impl {
 
     // GPU buffers
     cynnl::vk::GpuBuffer paramsBuf;         // HOST_VISIBLE, maxFramesInFlight * paramsStride
-    cynnl::vk::GpuBuffer occGridBuf;        // DEVICE_LOCAL, padded to 4 bytes
+    cynnl::vk::GpuBuffer occGridBuf;        // DEVICE_LOCAL, skip distances of the grid, padded to 4 bytes
     cynnl::vk::GpuBuffer dummyDepthBuf;     // DEVICE_LOCAL, 4 bytes
     cynnl::vk::GpuBuffer workRadTransBuf;   // float4[maxW * maxH]
     cynnl::vk::GpuBuffer workCompDepthBuf;  // float4[maxW * maxH]
@@ -416,9 +416,9 @@ Result<VkNrmSession> VkNrmSession::create(const cynnl::vk::VkContext& ctx,
         if (!upNet.ok()) {
             return upNet;
         }
-        // Upload occupancy grid + dummy depth
+        // Upload the skip distances of the occupancy grid + dummy depth
         std::vector<uint8_t> occPad(static_cast<size_t>(session.impl_->occGridAlignedBytes), 0u);
-        std::memcpy(occPad.data(), asset.occupancyGrid.data().data(), asset.occupancyGrid.byteSize());
+        std::memcpy(occPad.data(), asset.occupancyGrid.skipDistances().data(), asset.occupancyGrid.byteSize());
 
         auto stgRes = cynnl::vk::GpuBuffer::create(
             ctx, session.impl_->occGridAlignedBytes,
@@ -473,7 +473,7 @@ Status VkNrmSession::recordUploadAsset(VkCommandBuffer cmd, const cynnl::vk::Sta
 
     uint8_t* occDst = static_cast<uint8_t*>(staging.mapped) + impl_->netUploadStagingBytes;
     std::memset(occDst, 0, static_cast<size_t>(impl_->occGridAlignedBytes));
-    std::memcpy(occDst, impl_->asset.occupancyGrid.data().data(), impl_->asset.occupancyGrid.byteSize());
+    std::memcpy(occDst, impl_->asset.occupancyGrid.skipDistances().data(), impl_->asset.occupancyGrid.byteSize());
 
     VkBufferCopy cp{staging.buffer.offset + impl_->netUploadStagingBytes, 0, impl_->occGridAlignedBytes};
     impl_->ctx.table().vkCmdCopyBuffer(cmd, staging.buffer.buffer, impl_->occGridBuf.handle(), 1, &cp);

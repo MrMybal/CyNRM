@@ -168,115 +168,58 @@ void mainVolumetric(uint3 tid : SV_DispatchThreadID) {
         float transThresh = p.surfParams.w;
 
         bool useSkip = ((p.flags & CYNRM_FLAG_EMPTY_SPACE_SKIP) != 0u) && (p.occDimX > 0u);
-        uint3 dims = uint3(max(p.occDimX, 1u), max(p.occDimY, 1u), max(p.occDimZ, 1u));
-        float3 ext = max(boxMax - boxMin, float3(1e-8));
-        float3 cellSize = ext / float3(dims);
-        float3 pStart = ray.origin + ray.dir * t0;
-        float3 gPos = (pStart - boxMin) / max(cellSize, float3(1e-8));
+        CynrmDda dda = CynrmDda::begin(ray, boxMin, boxMax,
+            uint3(max(p.occDimX, 1u), max(p.occDimY, 1u), max(p.occDimZ, 1u)), t0, t1);
 
-        int3 cell = clamp(int3(floor(gPos)), int3(0), int3(dims) - int3(1));
-        int3 stepDir = int3(0);
-        float3 tMaxAxis = float3(1e30);
-        float3 tDeltaAxis = float3(1e30);
+        // Span being marched: [t0, t1] when !useSkip, else the current cell of the DDA.
+        float segStart = t0;
+        float segEnd = useSkip ? t0 : t1;
+        bool marching = true;
 
-        if (useSkip) {
-            for (int axis = 0; axis < 3; ++axis) {
-                float d = ray.dir[axis];
-                if (d > 1e-9) {
-                    stepDir[axis] = 1;
-                    float nextB = boxMin[axis] + float(cell[axis] + 1) * cellSize[axis];
-                    tMaxAxis[axis] = (nextB - ray.origin[axis]) / d;
-                    tDeltaAxis[axis] = cellSize[axis] / d;
-                } else if (d < -1e-9) {
-                    stepDir[axis] = -1;
-                    float nextB = boxMin[axis] + float(cell[axis]) * cellSize[axis];
-                    tMaxAxis[axis] = (nextB - ray.origin[axis]) / d;
-                    tDeltaAxis[axis] = -cellSize[axis] / d;
-                }
-            }
-        }
-
-        float tCurr = t0;
-        int lastK = -1;
-        uint maxOuterIter = useSkip ? (dims.x + dims.y + dims.z + 8u) : 1u;
-
-        // Unified outer loop: 1 active span [t0, t1] when !useSkip, or DDA active cells when useSkip.
+        // One network evaluation per iteration, so that the rays of a group evaluate together.
         // Contains a SINGLE cynnlEvalInline call site in the entire shader!
-        for (uint iter = 0u; iter < maxOuterIter; ++iter) {
-            float segStart = t0;
-            float segEnd = t1;
-            bool cellActive = true;
-
-            if (useSkip) {
-                if (any(cell < int3(0)) || any(cell >= int3(dims))) {
-                    break;
-                }
-                float tNext = min(min(tMaxAxis.x, tMaxAxis.y), min(tMaxAxis.z, t1));
-                segStart = max(tCurr, t0);
-                segEnd = min(tNext, t1);
-                cellActive = (segEnd > segStart) && (cynrmLoadOccRaw(gOccGrid, dims, uint3(cell)) > 0u);
-
-                tCurr = tNext;
-                if (tMaxAxis.x <= tMaxAxis.y && tMaxAxis.x <= tMaxAxis.z) {
-                    cell.x += stepDir.x;
-                    tMaxAxis.x += tDeltaAxis.x;
-                } else if (tMaxAxis.y <= tMaxAxis.z) {
-                    cell.y += stepDir.y;
-                    tMaxAxis.y += tDeltaAxis.y;
-                } else {
-                    cell.z += stepDir.z;
-                    tMaxAxis.z += tDeltaAxis.z;
+        for (int k = 0; k < maxSamples; ++k) {
+            float t = tBase + float(k) * stepSize;
+            while (marching && t >= segEnd) {
+                marching = useSkip && dda.next(gOccGrid, segStart, segEnd);
+                if (marching && t < segStart) {
+                    k = max(k, int(ceil((segStart - tBase) / stepSize)));
+                    t = tBase + float(k) * stepSize;
                 }
             }
-
-            if (cellActive) {
-                int kMin = int(ceil((segStart - tBase) / stepSize));
-                bool terminated = false;
-                for (int k = max(lastK + 1, kMin); k < maxSamples; ++k) {
-                    float t = tBase + float(k) * stepSize;
-                    if (t >= segEnd) {
-                        break;
-                    }
-                    lastK = k;
-                    float dt = min(stepSize, t1 - t);
-                    float3 worldPos = ray.origin + ray.dir * t;
-                    float3 u = cynrmWorldToNorm(worldPos, boxMin, boxMax);
-
-                    float4 sampleOut;
-                    evalVolumetricNetwork(p, u, ray.dir, sampleOut);
-                    steps += 1u;
-
-                    float sigma = max(0.0, sampleOut.x) * densityScale;
-                    if (sigma > 1e-5) {
-                        float stepTrans = exp(-sigma * dt);
-                        float alpha = 1.0 - stepTrans;
-
-                        float3 rad = max(float3(0.0), sampleOut.yzw) * radianceScale;
-                        rad = rad * albedo * phaseMod;
-                        if (emissionStrength > 0.0) {
-                            rad += rad * (emissionStrength * dt);
-                        }
-
-                        float contrib = transmittance * alpha;
-                        accumRad += rad * contrib;
-                        weightedT += t * contrib;
-                        weightSum += contrib;
-                        transmittance *= stepTrans;
-
-                        if (transmittance < transThresh) {
-                            transmittance = 0.0;
-                            terminated = true;
-                            break;
-                        }
-                    }
-                }
-                if (terminated) {
-                    break;
-                }
-            }
-
-            if (useSkip && tCurr >= t1 - 1e-7) {
+            if (!marching || k >= maxSamples) {
                 break;
+            }
+
+            float dt = min(stepSize, t1 - t);
+            float3 worldPos = ray.origin + ray.dir * t;
+            float3 u = cynrmWorldToNorm(worldPos, boxMin, boxMax);
+
+            float4 sampleOut;
+            evalVolumetricNetwork(p, u, ray.dir, sampleOut);
+            steps += 1u;
+
+            float sigma = max(0.0, sampleOut.x) * densityScale;
+            if (sigma > 1e-5) {
+                float stepTrans = exp(-sigma * dt);
+                float alpha = 1.0 - stepTrans;
+
+                float3 rad = max(float3(0.0), sampleOut.yzw) * radianceScale;
+                rad = rad * albedo * phaseMod;
+                if (emissionStrength > 0.0) {
+                    rad += rad * (emissionStrength * dt);
+                }
+
+                float contrib = transmittance * alpha;
+                accumRad += rad * contrib;
+                weightedT += t * contrib;
+                weightSum += contrib;
+                transmittance *= stepTrans;
+
+                if (transmittance < transThresh) {
+                    transmittance = 0.0;
+                    break;
+                }
             }
         }
     }

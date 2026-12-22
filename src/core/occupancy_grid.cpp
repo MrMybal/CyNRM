@@ -5,6 +5,7 @@
 #include "cynrm/core/procedural.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -87,6 +88,7 @@ Result<OccupancyMajorantGrid3D> OccupancyMajorantGrid3D::buildFromDenseVolume(
         }
     }
     grid.header_.emptyCellCount = emptyCount;
+    grid.buildSkipDistances();
     return grid;
 }
 
@@ -176,6 +178,7 @@ Result<OccupancyMajorantGrid3D> OccupancyMajorantGrid3D::buildFromSdfGrid(
         }
     }
     grid.header_.emptyCellCount = skippableCount;
+    grid.buildSkipDistances();
     return grid;
 }
 
@@ -197,9 +200,56 @@ Result<OccupancyMajorantGrid3D> OccupancyMajorantGrid3D::fromRaw(const Occupancy
     OccupancyMajorantGrid3D grid;
     grid.header_ = header;
     grid.cells_.assign(data.begin(), data.end());
+    grid.buildSkipDistances();
     return grid;
 }
 
+// Two raster passes over the 26 neighbours give the exact distance for this metric (largest of the
+// three axis distances). A border of far cells stands for the outside of the grid: nothing to find there.
+void OccupancyMajorantGrid3D::buildSkipDistances() {
+    const size_t dx = header_.dimX, dy = header_.dimY, dz = header_.dimZ;
+    const size_t rowPitch = dx + 2u;
+    const size_t slicePitch = rowPitch * (dy + 2u);
+    std::vector<uint8_t> dist(slicePitch * (dz + 2u), 255u);
+
+    const auto rowMin = [](const uint8_t* p) { return std::min({p[-1], p[0], p[1]}); };
+    const auto relax = [](uint8_t& d, uint8_t nearest) {
+        if (nearest < d) {
+            d = static_cast<uint8_t>(std::min<int>(d, nearest + 1));
+        }
+    };
+
+    for (size_t z = 0; z < dz; ++z) {
+        for (size_t y = 0; y < dy; ++y) {
+            uint8_t* row = dist.data() + (z + 1u) * slicePitch + (y + 1u) * rowPitch + 1u;
+            for (size_t x = 0; x < dx; ++x) {
+                uint8_t* d = row + x;
+                if (!isCellSkippable(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z))) {
+                    *d = 0u;
+                    continue;
+                }
+                const uint8_t* below = d - slicePitch;
+                relax(*d, std::min({d[-1], rowMin(d - rowPitch), rowMin(below - rowPitch), rowMin(below),
+                                    rowMin(below + rowPitch)}));
+            }
+        }
+    }
+    skipDistances_.resize(cells_.size());
+    for (size_t z = dz; z-- > 0u;) {
+        for (size_t y = dy; y-- > 0u;) {
+            uint8_t* row = dist.data() + (z + 1u) * slicePitch + (y + 1u) * rowPitch + 1u;
+            for (size_t x = dx; x-- > 0u;) {
+                uint8_t* d = row + x;
+                const uint8_t* above = d + slicePitch;
+                relax(*d, std::min({d[1], rowMin(d + rowPitch), rowMin(above - rowPitch), rowMin(above),
+                                    rowMin(above + rowPitch)}));
+                skipDistances_[(z * dy + y) * dx + x] = *d;
+            }
+        }
+    }
+}
+
+// Mirrored by CynrmDda in shaders/public/cynrm.slang.
 OccupancyMajorantGrid3D::DdaStats OccupancyMajorantGrid3D::traverseDda(
     const Ray& ray, const Aabb& aabb,
     float tStart, float tEnd,
@@ -210,97 +260,78 @@ OccupancyMajorantGrid3D::DdaStats OccupancyMajorantGrid3D::traverseDda(
         return stats;
     }
 
+    // Finite, so that 0 * kNever stays 0 for the axes the ray does not move along.
+    constexpr float kNever = 1e30f;
+    const std::array<int, 3> dims{static_cast<int>(header_.dimX), static_cast<int>(header_.dimY),
+                                  static_cast<int>(header_.dimZ)};
     const Vec3 ext = aabb.extent();
-    const Vec3 dims{static_cast<float>(header_.dimX),
-                    static_cast<float>(header_.dimY),
-                    static_cast<float>(header_.dimZ)};
-    const Vec3 cellSize{ext.x / dims.x, ext.y / dims.y, ext.z / dims.z};
-
-    // Map ray start point into grid space [0, dims]
     const Vec3 pStart = ray.at(tStart);
-    const Vec3 gPos{
-        (pStart.x - aabb.minBounds.x) / std::max(cellSize.x, 1e-8f),
-        (pStart.y - aabb.minBounds.y) / std::max(cellSize.y, 1e-8f),
-        (pStart.z - aabb.minBounds.z) / std::max(cellSize.z, 1e-8f)
-    };
+    const std::array<float, 3> boxMin{aabb.minBounds.x, aabb.minBounds.y, aabb.minBounds.z};
+    const std::array<float, 3> extent{ext.x, ext.y, ext.z};
+    const std::array<float, 3> origin{ray.origin.x, ray.origin.y, ray.origin.z};
+    const std::array<float, 3> dir{ray.dir.x, ray.dir.y, ray.dir.z};
+    const std::array<float, 3> start{pStart.x, pStart.y, pStart.z};
 
-    int cx = std::clamp(static_cast<int>(std::floor(gPos.x)), 0, static_cast<int>(header_.dimX) - 1);
-    int cy = std::clamp(static_cast<int>(std::floor(gPos.y)), 0, static_cast<int>(header_.dimY) - 1);
-    int cz = std::clamp(static_cast<int>(std::floor(gPos.z)), 0, static_cast<int>(header_.dimZ) - 1);
-
-    const float inf = std::numeric_limits<float>::infinity();
-    auto initAxis = [&](float dirComp, float originComp, float minB, float cSize, int cIdx,
-                        int& step, float& tMaxAxis, float& tDeltaAxis) {
-        if (dirComp > 1e-9f) {
-            step = 1;
-            const float nextBoundary = minB + static_cast<float>(cIdx + 1) * cSize;
-            tMaxAxis = (nextBoundary - originComp) / dirComp;
-            tDeltaAxis = cSize / dirComp;
-        } else if (dirComp < -1e-9f) {
-            step = -1;
-            const float nextBoundary = minB + static_cast<float>(cIdx) * cSize;
-            tMaxAxis = (nextBoundary - originComp) / dirComp;
-            tDeltaAxis = -cSize / dirComp;
-        } else {
-            step = 0;
-            tMaxAxis = inf;
-            tDeltaAxis = inf;
+    std::array<int, 3> cell{};
+    std::array<int, 3> step{};
+    std::array<float, 3> tMax{kNever, kNever, kNever};
+    std::array<float, 3> tDelta{kNever, kNever, kNever};
+    for (size_t a = 0; a < 3u; ++a) {
+        const float cellSize = extent[a] / static_cast<float>(dims[a]);
+        const float g = (start[a] - boxMin[a]) / std::max(cellSize, 1e-8f);
+        cell[a] = std::clamp(static_cast<int>(std::floor(g)), 0, dims[a] - 1);
+        if (std::abs(dir[a]) > 1e-9f) {
+            step[a] = dir[a] > 0.0f ? 1 : -1;
+            const float boundary = boxMin[a] + static_cast<float>(cell[a] + (step[a] > 0 ? 1 : 0)) * cellSize;
+            tMax[a] = (boundary - origin[a]) / dir[a];
+            tDelta[a] = cellSize / std::abs(dir[a]);
         }
-    };
-
-    int stepX = 0, stepY = 0, stepZ = 0;
-    float tMaxX = inf, tMaxY = inf, tMaxZ = inf;
-    float tDeltaX = inf, tDeltaY = inf, tDeltaZ = inf;
-    initAxis(ray.dir.x, ray.origin.x, aabb.minBounds.x, cellSize.x, cx, stepX, tMaxX, tDeltaX);
-    initAxis(ray.dir.y, ray.origin.y, aabb.minBounds.y, cellSize.y, cy, stepY, tMaxY, tDeltaY);
-    initAxis(ray.dir.z, ray.origin.z, aabb.minBounds.z, cellSize.z, cz, stepZ, tMaxZ, tDeltaZ);
+    }
 
     float tCurr = tStart;
     const uint32_t maxDdaIter = header_.dimX + header_.dimY + header_.dimZ + 8u;
-
     for (uint32_t iter = 0; iter < maxDdaIter; ++iter) {
-        if (cx < 0 || cy < 0 || cz < 0 ||
-            cx >= static_cast<int>(header_.dimX) ||
-            cy >= static_cast<int>(header_.dimY) ||
-            cz >= static_cast<int>(header_.dimZ)) {
+        if (cell[0] < 0 || cell[1] < 0 || cell[2] < 0 ||
+            cell[0] >= dims[0] || cell[1] >= dims[1] || cell[2] >= dims[2]) {
             break;
         }
+        const uint32_t ux = static_cast<uint32_t>(cell[0]);
+        const uint32_t uy = static_cast<uint32_t>(cell[1]);
+        const uint32_t uz = static_cast<uint32_t>(cell[2]);
+        ++stats.gridReads;
 
-        const float tNext = std::min({tMaxX, tMaxY, tMaxZ, tEnd});
-        const float tCellEnter = std::max(tCurr, tStart);
-        const float tCellExit = std::min(tNext, tEnd);
+        // The cells less than `reach` cells away are all skippable: leave them in one step.
+        const uint32_t skip = skipDistance(ux, uy, uz);
+        const int reach = static_cast<int>(std::max(skip, 1u));
+        const float ahead = static_cast<float>(reach - 1);
+        const float tExit = std::min({tMax[0] + ahead * tDelta[0], tMax[1] + ahead * tDelta[1],
+                                      tMax[2] + ahead * tDelta[2]});
+        const float tNext = std::min(tExit, tEnd);
+        const bool last = tNext >= tEnd - 1e-7f;
 
-        const uint32_t ux = static_cast<uint32_t>(cx);
-        const uint32_t uy = static_cast<uint32_t>(cy);
-        const uint32_t uz = static_cast<uint32_t>(cz);
+        uint32_t crossed = last ? 1u : 0u;
+        for (size_t a = 0; a < 3u; ++a) {
+            const float boundaries = (tNext - tMax[a]) / tDelta[a];
+            const int k = last ? std::clamp(static_cast<int>(std::ceil(boundaries)), 0, reach - 1)
+                               : std::clamp(static_cast<int>(std::floor(boundaries)) + 1, 0, reach);
+            cell[a] += step[a] * k;
+            tMax[a] += static_cast<float>(k) * tDelta[a];
+            crossed += static_cast<uint32_t>(k);
+        }
 
-        ++stats.cellsVisited;
-        if (tCellExit > tCellEnter) {
-            if (isCellSkippable(ux, uy, uz)) {
-                ++stats.cellsSkipped;
-            } else {
-                const float val = cellValue(ux, uy, uz);
-                if (!onActiveCell(ux, uy, uz, tCellEnter, tCellExit, val)) {
-                    break;
-                }
+        if (skip > 0u) {
+            stats.cellsVisited += crossed;
+            stats.cellsSkipped += crossed;
+        } else {
+            ++stats.cellsVisited;
+            if (tNext > tCurr && !onActiveCell(ux, uy, uz, tCurr, tNext, cellValue(ux, uy, uz))) {
+                break;
             }
         }
-
-        if (tNext >= tEnd - 1e-7f) {
+        if (last) {
             break;
         }
-
-        tCurr = tNext;
-        if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
-            cx += stepX;
-            tMaxX += tDeltaX;
-        } else if (tMaxY <= tMaxZ) {
-            cy += stepY;
-            tMaxY += tDeltaY;
-        } else {
-            cz += stepZ;
-            tMaxZ += tDeltaZ;
-        }
+        tCurr = std::max(tCurr, tNext);
     }
 
     return stats;

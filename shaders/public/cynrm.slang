@@ -151,12 +151,82 @@ public float cynrmVolumetricStepSize(float boxDiagonal, float segmentLength, uin
     return max(step, segmentLength / budget);
 }
 
-// Loads 1-byte quantized value from packed OccupancyMajorantGrid3D ByteAddressBuffer.
+// Loads the byte of one cell from a packed grid: cynrm::OccupancyMajorantGrid3D::skipDistances() in the
+// buffers of VkNrmSession (0 = the cell must be marched).
 public uint cynrmLoadOccRaw(ByteAddressBuffer occBuf, uint3 dims, uint3 cell) {
     uint idx = (cell.z * dims.y + cell.y) * dims.x + cell.x;
     uint word = occBuf.Load((idx >> 2u) * 4u);
     return (word >> ((idx & 3u) * 8u)) & 0xFFu;
 }
+
+// Traversal of a grid of skip distances, mirrors cynrm::OccupancyMajorantGrid3D::traverseDda(). A cell of
+// skip distance n > 0 is left together with all the cells less than n cells away, in one step.
+public struct CynrmDda {
+    int3 dims;
+    int3 cell;
+    int3 stepDir;
+    float3 tMax;   // ray distance of the next cell boundary on each axis
+    float3 tDelta; // ray distance between two boundaries of one axis
+    float tCurr;
+    float tEnd;
+    uint guard;
+
+    // [t0, t1]: segment of the ray inside the box.
+    public static CynrmDda begin(CynrmRay ray, float3 boxMin, float3 boxMax, uint3 gridDims, float t0, float t1) {
+        CynrmDda d;
+        d.dims = int3(gridDims);
+        d.stepDir = int3(0);
+        d.tMax = float3(1e30);
+        d.tDelta = float3(1e30);
+        d.tCurr = t0;
+        d.tEnd = t1;
+        d.guard = gridDims.x + gridDims.y + gridDims.z + 8u;
+
+        float3 cellSize = max(boxMax - boxMin, float3(1e-8)) / float3(gridDims);
+        float3 g = (ray.origin + ray.dir * t0 - boxMin) / max(cellSize, float3(1e-8));
+        d.cell = clamp(int3(floor(g)), int3(0), d.dims - int3(1));
+        for (int axis = 0; axis < 3; ++axis) {
+            float dir = ray.dir[axis];
+            if (abs(dir) > 1e-9) {
+                d.stepDir[axis] = dir > 0.0 ? 1 : -1;
+                float boundary = boxMin[axis] + float(d.cell[axis] + (dir > 0.0 ? 1 : 0)) * cellSize[axis];
+                d.tMax[axis] = (boundary - ray.origin[axis]) / dir;
+                d.tDelta[axis] = cellSize[axis] / abs(dir);
+            }
+        }
+        return d;
+    }
+
+    // Moves to the next cell that must be marched. False: none left on the segment.
+    [mutating]
+    public bool next(ByteAddressBuffer skipGrid, out float segStart, out float segEnd) {
+        segStart = tEnd;
+        segEnd = tEnd;
+        while (guard > 0u) {
+            if (tCurr >= tEnd - 1e-7 || any(cell < int3(0)) || any(cell >= dims)) {
+                guard = 0u;
+                break;
+            }
+            guard -= 1u;
+            uint skip = cynrmLoadOccRaw(skipGrid, uint3(dims), uint3(cell));
+            float reach = float(max(skip, 1u));
+            float3 tLeave = tMax + (reach - 1.0) * tDelta;
+            float tNext = min(min(tLeave.x, tLeave.y), min(tLeave.z, tEnd));
+            float3 k = clamp(floor((float3(tNext) - tMax) / tDelta) + 1.0, float3(0.0), float3(reach));
+            cell += stepDir * int3(k);
+            tMax += k * tDelta;
+
+            float tEnter = tCurr;
+            tCurr = max(tCurr, tNext);
+            if (skip == 0u && tNext > tEnter) {
+                segStart = tEnter;
+                segEnd = tNext;
+                return true;
+            }
+        }
+        return false;
+    }
+};
 
 public float3 cynrmWorldToNorm(float3 worldPos, float3 boxMin, float3 boxMax) {
     float3 ext = max(boxMax - boxMin, float3(1e-8));

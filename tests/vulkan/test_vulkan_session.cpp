@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 using namespace cynrm;
 using namespace cynrm::vk;
@@ -41,4 +42,40 @@ TEST_CASE("B1 (GPU): maxSteps bounds the evaluations of a ray, whatever the size
             }
         }
     }
+}
+
+TEST_CASE("O1 (GPU): long skips through a hollow volume march the same cells as the CPU") {
+    auto& host = test::sharedHost();
+    constexpr uint32_t W = 96u, H = 96u;
+    // The network is dense everywhere: a missed or an extra cell changes the image and the step counts.
+    NrmAsset asset = test::constantAsset({{-1.0f, -0.5f, -2.0f}, {1.0f, 1.0f, 1.0f}}, 1.0f, {0.5f, 0.6f, 0.7f}, 1.5f);
+    OccupancyGridHeader h{};
+    h.dimX = h.dimY = h.dimZ = 32u;
+    std::vector<uint8_t> cells(32u * 32u * 32u, 0u);
+    cynnl::Rng rng(3u);
+    for (int i = 0; i < 600; ++i) {
+        cells[rng.nextU32() % cells.size()] = 255u;
+    }
+    auto grid = OccupancyMajorantGrid3D::fromRaw(h, cells);
+    REQUIRE(grid.ok());
+    asset.occupancyGrid = std::move(grid.value());
+
+    const CameraParams cam = CameraParams::lookAt({1.4f, 0.9f, 3.0f}, {0.0f, 0.2f, -0.5f}, {0.0f, 1.0f, 0.0f}, 45.0f, 1.0f);
+    RaymarchSettings s{};
+    s.maxSteps = 96u;
+    s.enableJitter = false;
+    auto sess = test::makeSession(asset, W, H);
+    auto cpu = CpuNrmSession::create(asset);
+    REQUIRE(cpu.ok());
+    auto gpu = sess.renderVolumetricSync(host.queue(), host.commandPool(), cam, W, H, s);
+    REQUIRE(gpu.ok());
+    const auto ref = cpu.value().renderVolumetric(cam, W, H, s);
+    size_t marched = 0u, different = 0u;
+    for (size_t i = 0; i < ref.stepCounts.size(); ++i) {
+        marched += ref.stepCounts[i] > 0u ? 1u : 0u;
+        different += ref.stepCounts[i] != gpu.value().stepCounts[i] ? 1u : 0u;
+    }
+    CHECK(marched > 1000u);
+    CHECK(different * 500u < ref.stepCounts.size()); // samples that fall on a cell boundary
+    CHECK(computeImageQuality(ref.compositedRgb, gpu.value().compositedRgb, W, H).psnrDb > 45.0);
 }

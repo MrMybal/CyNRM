@@ -96,6 +96,9 @@ Little-endian, zero Vulkan dependency, strict bounds and IEEE 802.3 CRC32 verifi
   - Stores conservative **lower bound** of positive distance to the zero-isosurface (`minDist` over cell corners & interior minus half-voxel safety margin, quantized **down** with `floor`):
     - `q = 0` means the macro-cell may contain or be adjacent to the surface -> enter Neural Sphere Tracing.
     - `q > 0` means the entire cell is strictly outside the surface by at least `dequant(q) > 0` -> skip cell immediately!
+- **Skip distances** (both modes, derived when a grid is built or loaded, not stored in `.cynrm`): 1 byte per cell, the distance to the nearest cell that must be marched, in cells along the farthest axis.
+  - From a cell of skip distance `n > 0` the ray leaves all the cells less than `n` cells away in one step: a hollow `64^3` volume takes about 2 grid reads per ray instead of 77.
+  - `skipDistances()` is what `VkNrmSession` uploads; `CynrmDda` (`cynrm.slang`) is the shader mirror of `traverseDda()`.
 
 ## 4. `CyNNL 0.4.0` `cynnlEvalInline` BDA Integration
 

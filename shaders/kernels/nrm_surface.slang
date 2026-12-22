@@ -141,33 +141,8 @@ void mainSurface(uint3 tid : SV_DispatchThreadID) {
         float normalEps = p.surfParams.z;
         bool useSkip = ((p.flags & CYNRM_FLAG_EMPTY_SPACE_SKIP) != 0u) && (p.occDimX > 0u);
 
-        uint3 dims = uint3(max(p.occDimX, 1u), max(p.occDimY, 1u), max(p.occDimZ, 1u));
-        float3 ext = max(boxMax - boxMin, float3(1e-8));
-        float3 cellSize = ext / float3(dims);
-        float3 pStart = ray.origin + ray.dir * t0;
-        float3 gPos = (pStart - boxMin) / max(cellSize, float3(1e-8));
-
-        int3 cell = clamp(int3(floor(gPos)), int3(0), int3(dims) - int3(1));
-        int3 stepDir = int3(0);
-        float3 tMaxAxis = float3(1e30);
-        float3 tDeltaAxis = float3(1e30);
-
-        if (useSkip) {
-            for (int axis = 0; axis < 3; ++axis) {
-                float d = ray.dir[axis];
-                if (d > 1e-9) {
-                    stepDir[axis] = 1;
-                    float nextB = boxMin[axis] + float(cell[axis] + 1) * cellSize[axis];
-                    tMaxAxis[axis] = (nextB - ray.origin[axis]) / d;
-                    tDeltaAxis[axis] = cellSize[axis] / d;
-                } else if (d < -1e-9) {
-                    stepDir[axis] = -1;
-                    float nextB = boxMin[axis] + float(cell[axis]) * cellSize[axis];
-                    tMaxAxis[axis] = (nextB - ray.origin[axis]) / d;
-                    tDeltaAxis[axis] = -cellSize[axis] / d;
-                }
-            }
-        }
+        CynrmDda dda = CynrmDda::begin(ray, boxMin, boxMax,
+            uint3(max(p.occDimX, 1u), max(p.occDimY, 1u), max(p.occDimZ, 1u)), t0, t1);
 
         // State machine phases:
         //   0 = sphere trace (with DDA skipping empty cells between active segments)
@@ -176,8 +151,6 @@ void mainSurface(uint3 tid : SV_DispatchThreadID) {
         uint phase = 0u;
         float segStart = t0;
         float segEnd = useSkip ? t0 : t1;
-        float ddaTCurr = t0;
-        bool ddaDone = !useSkip;
 
         float t = t0;
         float prevT = t0;
@@ -204,61 +177,18 @@ void mainSurface(uint3 tid : SV_DispatchThreadID) {
         for (uint guard = 0u; guard < totalBudget; ++guard) {
             // Advance DDA whenever current active segment is exhausted in Phase 0
             if (phase == 0u) {
-                while (t >= segEnd) {
-                    if (ddaDone || ddaTCurr >= t1 - 1e-7) {
-                        guard = totalBudget; // exit cleanly
-                        break;
-                    }
-                    bool foundActive = false;
-                    uint maxDda = dims.x + dims.y + dims.z + 8u;
-                    for (uint it = 0u; it < maxDda; ++it) {
-                        if (any(cell < int3(0)) || any(cell >= int3(dims))) {
-                            ddaDone = true;
-                            break;
-                        }
-                        float tNext = min(min(tMaxAxis.x, tMaxAxis.y), min(tMaxAxis.z, t1));
-                        float cEnter = max(ddaTCurr, t0);
-                        float cExit = min(tNext, t1);
-                        uint occRaw = cynrmLoadOccRaw(gOccGrid, dims, uint3(cell));
-
-                        ddaTCurr = tNext;
-                        if (tMaxAxis.x <= tMaxAxis.y && tMaxAxis.x <= tMaxAxis.z) {
-                            cell.x += stepDir.x;
-                            tMaxAxis.x += tDeltaAxis.x;
-                        } else if (tMaxAxis.y <= tMaxAxis.z) {
-                            cell.y += stepDir.y;
-                            tMaxAxis.y += tDeltaAxis.y;
-                        } else {
-                            cell.z += stepDir.z;
-                            tMaxAxis.z += tDeltaAxis.z;
-                        }
-                        if (ddaTCurr >= t1 - 1e-7) {
-                            ddaDone = true;
-                        }
-
-                        if (cExit > cEnter && occRaw == 0u) {
-                            segStart = cEnter;
-                            segEnd = cExit;
-                            if (segStart > t + 1e-5) {
-                                // DDA jumped across empty cells: reset over-relaxation state
-                                t = segStart;
-                                prevT = segStart;
-                                prevRadius = 0.0;
-                                prevStepLen = 0.0;
-                            }
-                            foundActive = true;
-                            break;
-                        }
-                        if (ddaDone) {
-                            break;
-                        }
-                    }
-                    if (!foundActive) {
-                        guard = totalBudget;
-                        break;
+                bool foundActive = true;
+                while (foundActive && t >= segEnd) {
+                    foundActive = useSkip && dda.next(gOccGrid, segStart, segEnd);
+                    if (foundActive && segStart > t + 1e-5) {
+                        // Jumped across empty cells: reset over-relaxation state
+                        t = segStart;
+                        prevT = segStart;
+                        prevRadius = 0.0;
+                        prevStepLen = 0.0;
                     }
                 }
-                if (guard >= totalBudget || steps >= p.surfaceMaxSteps) {
+                if (!foundActive || steps >= p.surfaceMaxSteps) {
                     break;
                 }
             }
