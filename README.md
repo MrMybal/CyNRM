@@ -1,5 +1,7 @@
 # CyNRM — Cy Neural Raymarching
 
+[Source version 0.1.0](CMakeLists.txt) · [GitHub](https://github.com/MrMybal/CyNRM) · [License](LICENSE)
+
 **CyNRM** is a standalone, engine-agnostic, MIT-licensed, real-time **Neural Raymarching** library built on **CyNNL 0.4.0** (`../CyNNL`) in **100% C++20 + Slang + Vulkan 1.3/1.4**, with a CPU/GPU volumetric & SDF neural baker (`cynrm::bake` / `cynrm-bake`) and CPU-only headless CI support.
 
 It accelerates the two core real-time neural raymarching workloads using a conservative **`OccupancyMajorantGrid3D` (3D Amanatides-Woo DDA)**, **Blue-Noise / IGN temporal jitter**, **Half/Quarter-Resolution Temporal Reprojection + Depth-Aware Bilateral Upsampling**, **Early-Z scene depth clipping**, and in-register **`CyNNL 0.4.0` `cynnlEvalInline` via `VK_KHR_buffer_device_address` (`CynnlInlineAddresses`)**:
@@ -79,7 +81,7 @@ The GPU bakes of these tests are not reproducible bit for bit: the figures move 
 
 ## Benchmarks
 
-Measured on the first version of CyNRM (commit `091b47a`), before the long skips through empty space and the change of the volumetric step.
+Measured on the first version of CyNRM (commit `628c5cd`), before the long skips through empty space and the change of the volumetric step.
 
 ### 1. Volumetric Compression (Cumulus Cloud vs Dense FP16 4-Channel Grid)
 
